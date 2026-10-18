@@ -19,12 +19,7 @@ Needs Windows 10 or 11, 64-bit.
 
 ### "Windows protected your PC"?
 
-That's expected. The app is free and not code-signed, so Windows doesn't recognise the publisher. To run it:
-
-1. Click **More info** (small text under the message).
-2. Click **Run anyway**.
-
-You only see this once.
+Releases are code-signed (see the [code signing policy](#code-signing-policy)), so this shouldn't appear. If it does, for an older unsigned version, click **More info** (small text under the message), then **Run anyway**. Older versions don't run at all with Smart App Control turned on.
 
 ## How to use it
 
@@ -85,7 +80,7 @@ Once something is selected:
 | `Ctrl`+`Shift`+`S` | Save as… |
 | `Ctrl`+`P` | Pin to screen |
 | right-click | Start over (if nothing is drawn yet) |
-| `Esc` | Close without copying |
+| `Esc` | Deselect the selected drawing, or close without copying |
 
 While typing text, `Enter` makes a new line, `Ctrl`+`V` pastes, and `Esc` or clicking elsewhere finishes it.
 
@@ -153,6 +148,9 @@ The icon is drawn by code: `node tools/make-icon.mjs` regenerates `assets/icon.i
 | `src/settings.rs` | Settings file, Settings window, start with Windows |
 | `src/countdown.rs` | The delayed-capture countdown |
 | `src/dialogs.rs` | Save, colour and folder dialogs |
+| `src/dim.rs` | Greying the screen the moment a capture starts |
+| `src/update.rs` | Checking GitHub for a new version and installing it |
+| `src/util.rs` | Small shared helpers: strings, paths, file names |
 | `installer/` | Inno Setup script |
 
 ## Releasing
@@ -165,6 +163,26 @@ git tag v0.1.0 && git push origin v0.1.0
 
 GitHub Actions builds the installer and the portable exe and attaches them to a **draft** release. Review it and publish it from the Releases page.
 
+Tagged releases are Authenticode signed through SignPath, set up by the `SIGNPATH_ORGANIZATION_ID` repository variable and `SIGNPATH_API_TOKEN` secret; the artifact configurations to paste into SignPath are in `signpath/`. The workflow stops twice for you to approve a signing request on SignPath: once for the app and Inno Setup's uninstaller, once for the finished installer. Without the variable, releases build unsigned.
+
+The installer is also signed with a key held in the `UPDATE_SIGNING_KEY` repository secret, and installed copies only update to an installer signed with it (the public half is `assets/update-key.pub`). `tools/make-signing-key.ps1` made the key; keep the private half backed up, because a new key stops installed copies from updating.
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+Only the installer and the app built by this repository's [release workflow](.github/workflows/release.yml) from its own source are signed, and every signing request is approved by hand.
+
+| Role | Members |
+|---|---|
+| Authors (commit without review) | [@TimWJT](https://github.com/TimWJT) |
+| Reviewers (review every outside change) | [@TimWJT](https://github.com/TimWJT) |
+| Approvers (approve every signing request) | [@TimWJT](https://github.com/TimWJT) |
+
+### Privacy
+
+The app sends nothing about you or your screenshots anywhere. Its only network use is checking GitHub for a new version, which you can turn off in Settings. The [privacy policy](PRIVACY.md) has the details and is shown during install.
+
 ## License
 
-Free for personal and other noncommercial use under the [PolyForm Noncommercial License 1.0.0](LICENSE). You may modify it and share your changes, but you must keep the credit to the author (the `Required Notice` line in the license), and you may not use it to make money. For commercial use, contact [@TimWJT](https://github.com/TimWJT) for a commercial license.
+Copyright (c) 2026 Tim. Licensed under the [GNU General Public License v3.0](LICENSE). You may use, modify, share and sell it, but anything you distribute that is built from it must also be released under the GPL-3.0, with its source code.

@@ -1,5 +1,10 @@
 ; Inno Setup script for the Windows installer. CI passes /DAppVersion=x.y.z.
 ; Build locally with: iscc /DAppVersion=0.1.0 installer\screenshot.iss
+;
+; A release build also passes /DSignedSetup. The uninstaller is the same program that setup
+; unpacks to a temp folder and runs, so Smart App Control blocks both unless it is signed. With
+; SignedSetup the first compile writes an unsigned copy to installer\signing and stops; CI has it
+; signed, puts it back, and the second compile builds that signature into the installer.
 
 #ifndef AppVersion
   #define AppVersion "0.0.0"
@@ -12,11 +17,20 @@ AppVersion={#AppVersion}
 AppPublisher=Tim
 AppPublisherURL=https://github.com/TimWJT/screenshot
 AppSupportURL=https://github.com/TimWJT/screenshot/issues
+; Code signing checks the product name and version on every signed file, and setup's copy of
+; them would otherwise be Inno Setup's own.
+VersionInfoProductName=Screenshot
+VersionInfoVersion={#AppVersion}.0
+VersionInfoTextVersion={#AppVersion}
+VersionInfoProductVersion={#AppVersion}.0
+VersionInfoProductTextVersion={#AppVersion}
 DefaultDirName={localappdata}\Programs\Screenshot
 DefaultGroupName=Screenshot
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 LicenseFile=..\LICENSE
+; The update check talks to GitHub, so the privacy notice is shown before installing.
+InfoBeforeFile=..\PRIVACY.md
 OutputDir=..\dist
 OutputBaseFilename=Screenshot_{#AppVersion}_x64-setup
 SetupIconFile=..\assets\icon.ico
@@ -29,13 +43,20 @@ ArchitecturesInstallIn64BitMode=x64compatible
 ; The app holds this mutex while running, so setup asks to close it before updating.
 AppMutex=TimWJT.Screenshot.Instance
 CloseApplications=yes
+#ifdef SignedSetup
+SignedUninstaller=yes
+SignedUninstallerDir=signing
+#endif
 
 [Tasks]
-Name: "startup"; Description: "Start with Windows (stays in the tray)"; GroupDescription: "Options:"
+; Only offered on a first install. After that it belongs to Settings, and an update (which runs
+; silently and would otherwise apply the first install's choice again) must leave it alone.
+Name: "startup"; Description: "Start with Windows (stays in the tray)"; GroupDescription: "Options:"; Check: not IsUpgrade
 
 [Files]
 Source: "..\target\release\screenshot.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
+Source: "..\PRIVACY.md"; DestDir: "{app}"; DestName: "PRIVACY.txt"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\Screenshot"; Filename: "{app}\screenshot.exe"
@@ -60,3 +81,10 @@ Filename: "{app}\screenshot.exe"; Parameters: "--quit"; Flags: runhidden waitunt
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{userappdata}\Screenshot"
+
+[Code]
+// Already installed for this user: this run is an update.
+function IsUpgrade: Boolean;
+begin
+  Result := RegValueExists(HKCU, ExpandConstant('Software\Microsoft\Windows\CurrentVersion\Uninstall\{#SetupSetting("AppId")}_is1'), 'UninstallString');
+end;

@@ -4,7 +4,7 @@ version = "0.2.5"
 description = "A tiny screenshot tool for Windows"
 authors = ["Tim"]
 edition = "2021"
-license-file = "LICENSE"
+license = "GPL-3.0-only"
 repository = "https://github.com/TimWJT/screenshot"
 
 [dependencies]
@@ -14,6 +14,7 @@ windows-numerics = "0.3"
 version = "0.62"
 features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_DirectWrite",

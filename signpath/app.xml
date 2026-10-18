@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SignPath artifact configuration "app": the app and Inno Setup's setup/uninstall program,
+     signed before the installer is built. Paste into the SignPath project; this copy is the
+     one to edit. -->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" />
+  </parameters>
+  <zip-file>
+    <pe-file-set>
+      <include path="screenshot.exe" product-name="Screenshot" product-version="${version}" />
+      <include path="uninst-*.e32" product-name="Screenshot" product-version="${version}" />
+      <for-each>
+        <authenticode-sign />
+      </for-each>
+    </pe-file-set>
+  </zip-file>
+</artifact-configuration>
