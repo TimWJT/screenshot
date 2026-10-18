@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
+use windows::Win32::Globalization::{GetLocaleInfoEx, MultiByteToWideChar, LOCALE_IDEFAULTANSICODEPAGE, LOCALE_NAME_SYSTEM_DEFAULT, LOCALE_RETURN_NUMBER, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Controls::*;
@@ -79,12 +80,44 @@ fn file() -> PathBuf {
     config_dir().join("settings.ini")
 }
 
-/// Load settings. Returns false when there was no settings file yet (first run).
+/// Load settings. Returns false when there was no settings file yet (first run). A file that
+/// exists but can't be read right now leaves the settings as they were, rather than looking like
+/// a first run and having the defaults written over it.
 pub fn load() -> bool {
-    let Ok(text) = std::fs::read_to_string(file()) else { return false };
-    let c = parse(&text);
+    let bytes = match std::fs::read(file()) {
+        Ok(b) => b,
+        Err(e) => return e.kind() != std::io::ErrorKind::NotFound,
+    };
+    let c = parse(&decode(&bytes));
     CONFIG.with(|cfg| *cfg.borrow_mut() = c);
     true
+}
+
+/// The file's text. This app writes UTF-8, but Notepad can save it back as UTF-16 or in the
+/// system's ANSI code page. (Not CP_ACP: the manifest makes that UTF-8 for this process.)
+fn decode(bytes: &[u8]) -> String {
+    let utf16 = |b: &[u8], read: fn([u8; 2]) -> u16| String::from_utf16_lossy(&b.as_chunks::<2>().0.iter().map(|&c| read(c)).collect::<Vec<_>>());
+    if let Some(rest) = bytes.strip_prefix(&[0xff, 0xfe]) {
+        return utf16(rest, u16::from_le_bytes);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xfe, 0xff]) {
+        return utf16(rest, u16::from_be_bytes);
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    unsafe {
+        let mut cp = [0u16; 2];
+        GetLocaleInfoEx(LOCALE_NAME_SYSTEM_DEFAULT, LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER, Some(&mut cp));
+        let cp = match u32::from(cp[0]) | u32::from(cp[1]) << 16 {
+            0 => 1252,
+            cp => cp,
+        };
+        let n = MultiByteToWideChar(cp, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), bytes, None);
+        let mut w = vec![0u16; n.max(0) as usize];
+        let n = MultiByteToWideChar(cp, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), bytes, Some(&mut w));
+        String::from_utf16_lossy(&w[..n.max(0) as usize])
+    }
 }
 
 fn parse(text: &str) -> Config {
@@ -102,7 +135,7 @@ fn parse(text: &str) -> Config {
             "save_dir" => c.save_dir = v.to_string(),
             "autosave" => c.autosave = flag,
             "color" => c.color = u32::from_str_radix(v.trim_start_matches('#'), 16).unwrap_or(c.color),
-            "size" => c.size = v.parse::<f32>().unwrap_or(c.size).clamp(1.0, 40.0),
+            "size" => c.size = v.parse::<f32>().ok().filter(|s| s.is_finite()).unwrap_or(c.size).clamp(1.0, 40.0),
             "fill" => c.fill = flag,
             "check_updates" => c.check_updates = flag,
             "copy_scale" => c.copy_scale = num().filter(|n| COPY_SCALES.contains(n)).unwrap_or(c.copy_scale),
@@ -114,6 +147,13 @@ fn parse(text: &str) -> Config {
             }
             _ => {}
         }
+    }
+    // Only Ctrl, Alt, Shift and Win mean anything here, and a shortcut Settings wouldn't accept
+    // (a bare letter would fire on every keypress, system-wide) falls back to the default.
+    c.hotkey_mods &= MOD_CONTROL.0 | MOD_ALT.0 | MOD_SHIFT.0 | MOD_WIN.0;
+    if c.hotkey_vk > 0xff || (c.hotkey_vk != 0 && !valid_shortcut(c.hotkey_mods, c.hotkey_vk)) {
+        let d = Config::default();
+        (c.hotkey_mods, c.hotkey_vk) = (d.hotkey_mods, d.hotkey_vk);
     }
     c
 }
@@ -136,13 +176,14 @@ fn format(c: &Config) -> String {
     )
 }
 
-fn save() {
-    let _ = std::fs::create_dir_all(config_dir());
+fn save() -> std::io::Result<()> {
+    std::fs::create_dir_all(config_dir())?;
     // Write a temp file and swap it in, so the other process never reads a half-written file.
     let tmp = config_dir().join(format!("settings.{}.tmp", std::process::id()));
-    if std::fs::write(&tmp, format(&get())).is_ok() && std::fs::rename(&tmp, file()).is_err() {
+    std::fs::write(&tmp, format(&get()))?;
+    std::fs::rename(&tmp, file()).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
-    }
+    })
 }
 
 /// Is this usable as a global shortcut? A key with no Ctrl, Alt or Win would fire on normal
@@ -156,11 +197,12 @@ pub fn get() -> Config {
 }
 
 /// Change settings and write them out. Re-reads the file first, because the capture process
-/// and the tray process both write to it.
-pub fn update(f: impl FnOnce(&mut Config)) {
+/// and the tray process both write to it. The change applies either way; the error says why it
+/// couldn't be kept for next time.
+pub fn update(f: impl FnOnce(&mut Config)) -> std::io::Result<()> {
     load();
     CONFIG.with(|c| f(&mut c.borrow_mut()));
-    save();
+    save()
 }
 
 /// "Ctrl+Shift+S", "Alt+F1", "Print Screen".
@@ -360,7 +402,7 @@ unsafe fn build(hwnd: HWND, style: WINDOW_STYLE) {
     let prtsc = child(w!("BUTTON"), "Print Screen key also captures", check, ID_PRTSC, 16, 70, 400, 22);
     let startup = child(w!("BUTTON"), "Start with Windows (stays in the tray)", check, ID_STARTUP, 16, 96, 400, 22);
     child(w!("STATIC"), "Save folder", 0, -1, 16, 134, 130, 20);
-    let dir = child(w!("EDIT"), &cfg.save_path().to_string_lossy(), ES_AUTOHSCROLL as u32 | tab | WS_BORDER.0, ID_DIR, 16, 156, 316, 24);
+    child(w!("EDIT"), &cfg.save_path().to_string_lossy(), ES_AUTOHSCROLL as u32 | tab | WS_BORDER.0, ID_DIR, 16, 156, 316, 24);
     child(w!("BUTTON"), "Browse…", BS_PUSHBUTTON as u32 | tab, ID_BROWSE, 340, 155, 84, 26);
     let auto = child(w!("BUTTON"), "Also save every copied screenshot to this folder", check, ID_AUTOSAVE, 16, 188, 400, 22);
     let updates = child(w!("BUTTON"), "Tell me when there's a new version", check, ID_UPDATES, 16, 214, 400, 22);
@@ -407,7 +449,6 @@ unsafe fn build(hwnd: HWND, style: WINDOW_STYLE) {
             SendMessageW(scale, CB_SETCURSEL, Some(WPARAM(i)), None);
         }
     }
-    let _ = dir;
 
     // Size the window around a 440×362 client area and centre it on the primary monitor.
     let mut r = RECT { left: 0, top: 0, right: px(440), bottom: px(362) };
@@ -431,6 +472,13 @@ unsafe fn checked(hwnd: HWND, id: i32) -> bool {
     SendMessageW(item(hwnd, id), BM_GETCHECK, None, None).0 == 1
 }
 
+unsafe fn text(hwnd: HWND, id: i32) -> String {
+    let h = item(hwnd, id);
+    let mut buf = vec![0u16; GetWindowTextLengthW(h).max(0) as usize + 1];
+    let n = GetWindowTextW(h, &mut buf);
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
 /// Save what's in the window. False, after telling the user why, when something needs fixing.
 unsafe fn apply(hwnd: HWND) -> bool {
     let hk = SendMessageW(item(hwnd, ID_HOTKEY), HKM_GETHOTKEY, None, None).0 as u32;
@@ -446,9 +494,13 @@ unsafe fn apply(hwnd: HWND) -> bool {
     if flags & HOTKEYF_ALT != 0 {
         mods |= MOD_ALT.0;
     }
-    let mut buf = [0u16; 1024];
-    let n = GetWindowTextW(item(hwnd, ID_DIR), &mut buf);
-    let mut dir = String::from_utf16_lossy(&buf[..n as usize]).trim().to_string();
+    // The shortcut box can't show Win, so keep a Win shortcut from the settings file while the
+    // box still holds the rest of it.
+    let old = get();
+    if vk == old.hotkey_vk && mods == old.hotkey_mods & !MOD_WIN.0 {
+        mods = old.hotkey_mods;
+    }
+    let mut dir = text(hwnd, ID_DIR).trim().to_string();
     if Path::new(&dir) == default_save_dir() {
         dir.clear();
     }
@@ -463,13 +515,22 @@ unsafe fn apply(hwnd: HWND) -> bool {
         let _ = SetFocus(Some(item(hwnd, ID_DIR)));
         return false;
     }
+    // Make a new folder now, so a name Windows won't take (C:\Shots|2026, a missing drive) is
+    // caught here instead of failing on every capture.
+    if dir != old.save_dir && !dir.is_empty() {
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            crate::error_box(hwnd, &format!("Can't use {dir} as the save folder.\n\n{e}"));
+            let _ = SetFocus(Some(item(hwnd, ID_DIR)));
+            return false;
+        }
+    }
     let prtsc = checked(hwnd, ID_PRTSC);
     let auto = checked(hwnd, ID_AUTOSAVE);
     let updates = checked(hwnd, ID_UPDATES);
     let magnifier = checked(hwnd, ID_MAGNIFIER);
     let pick = SendMessageW(item(hwnd, ID_SCALE), CB_GETCURSEL, None, None).0;
     let scale = usize::try_from(pick).ok().and_then(|i| COPY_SCALES.get(i).copied());
-    update(|c| {
+    let saved = update(|c| {
         c.hotkey_mods = mods;
         c.hotkey_vk = vk;
         c.printscreen = prtsc;
@@ -483,6 +544,9 @@ unsafe fn apply(hwnd: HWND) -> bool {
     });
     set_autostart(checked(hwnd, ID_STARTUP));
     crate::apply_hotkeys();
+    if let Err(e) = saved {
+        crate::error_box(hwnd, &format!("These settings work until Screenshot closes, but they couldn't be saved for next time.\n\n{}\n{e}", file().display()));
+    }
     true
 }
 
@@ -500,9 +564,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let _ = DestroyWindow(hwnd);
                 }
                 ID_BROWSE => {
-                    let mut buf = [0u16; 1024];
-                    let n = GetWindowTextW(item(hwnd, ID_DIR), &mut buf);
-                    let cur = PathBuf::from(String::from_utf16_lossy(&buf[..n as usize]));
+                    let cur = PathBuf::from(text(hwnd, ID_DIR));
                     if let Some(p) = crate::dialogs::pick_folder(hwnd, &cur) {
                         let t = wide(&p);
                         let _ = SetWindowTextW(item(hwnd, ID_DIR), pcwstr(&t));
@@ -614,7 +676,22 @@ mod tests {
         assert_eq!(parse("").hotkey_mods, d.hotkey_mods);
         let partial = parse("custom_colors=#ff0000,zz,#00ff00\n").custom_colors;
         assert_eq!(partial[..4], [0xff0000, 0xffffff, 0x00ff00, 0xffffff], "bad or missing colours keep their default");
-        assert_eq!(parse("\u{feff}hotkey_vk=65\r\n").hotkey_vk, 65, "a byte-order mark doesn't hide the first line");
+        assert_eq!(parse("\u{feff}hotkey_mods=2\nhotkey_vk=65\r\n").hotkey_vk, 65, "a byte-order mark doesn't hide the first line");
+        assert_eq!(parse("size=NaN\n").size, d.size, "NaN isn't a size");
+        let bare = parse("hotkey_mods=0\nhotkey_vk=65\n");
+        assert_eq!((bare.hotkey_mods, bare.hotkey_vk), (d.hotkey_mods, d.hotkey_vk), "a bare letter isn't a shortcut");
+        assert_eq!(parse("hotkey_mods=2\nhotkey_vk=321\n").hotkey_vk, d.hotkey_vk, "not a key");
+    }
+
+    #[test]
+    fn reads_what_notepad_saves() {
+        let utf16: Vec<u8> = [0xff, 0xfe].into_iter().chain("save_dir=D:\\Écran\n".encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        assert_eq!(parse(&decode(&utf16)).save_dir, "D:\\Écran");
+        assert_eq!(parse(&decode("save_dir=D:\\Écran\n".as_bytes())).save_dir, "D:\\Écran");
+        // Not UTF-8: read in the ANSI code page rather than thrown away.
+        let ansi = parse(&decode(b"hotkey_mods=2\nhotkey_vk=66\nsave_dir=D:\\\xc9cran\n"));
+        assert_eq!(ansi.hotkey_vk, 66);
+        assert!(ansi.save_dir.starts_with("D:\\") && ansi.save_dir.ends_with("ran"));
     }
 
     #[test]

@@ -34,6 +34,9 @@ pub fn prepare() {
             RegisterClassExW(&wc);
         });
         let ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
+        if !crate::util::can_exclude_from_capture() {
+            return;
+        }
         let Ok(hwnd) = CreateWindowExW(ex, CLASS, None, WS_POPUP, 0, 0, 1, 1, None, None, Some(hinstance()), None) else { return };
         // The same 45% black the editor lays over everything outside the selection.
         if SetLayeredWindowAttributes(hwnd, COLORREF(0), 115, LWA_ALPHA).is_err() || SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_err() {

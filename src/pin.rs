@@ -120,7 +120,7 @@ unsafe fn resize(hwnd: HWND, p: &Pin, anchor: Option<POINT>) {
         Some(a) => {
             let fx = (a.x - r.left) as f32 / (r.right - r.left).max(1) as f32;
             let fy = (a.y - r.top) as f32 / (r.bottom - r.top).max(1) as f32;
-            (a.x - (fx * w as f32) as i32, a.y - (fy * h as f32) as i32)
+            (a.x - (fx * w as f32).round() as i32, a.y - (fy * h as f32).round() as i32)
         }
         None => (r.left, r.top),
     };
@@ -263,11 +263,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     p.alpha = a.clamp(40, 255) as u8;
                     let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), p.alpha, LWA_ALPHA);
                 } else {
+                    let old = p.zoom;
                     p.zoom = (p.zoom * 1.1f32.powi(steps)).clamp(0.1, 8.0);
                     if (p.zoom - 1.0).abs() < 0.04 {
                         p.zoom = 1.0;
                     }
-                    resize(hwnd, p, Some(POINT { x: x_lparam(lp), y: y_lparam(lp) }));
+                    // Already as big or small as it goes: nothing to move or repaint.
+                    if p.zoom != old {
+                        resize(hwnd, p, Some(POINT { x: x_lparam(lp), y: y_lparam(lp) }));
+                    }
                 }
             }
             LRESULT(0)

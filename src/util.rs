@@ -64,6 +64,15 @@ pub fn config_dir() -> PathBuf {
     PathBuf::from(std::env::var("APPDATA").unwrap_or_else(|_| ".".into())).join("Screenshot")
 }
 
+/// Can a window be kept out of screen captures (Windows 10 version 2004 and later)? Older
+/// versions take the same request without complaint and show the window as solid black instead.
+pub fn can_exclude_from_capture() -> bool {
+    use windows::Win32::System::SystemInformation::{GetVersionExW, OSVERSIONINFOW};
+    let mut v = OSVERSIONINFOW { dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32, ..Default::default() };
+    // The manifest lists Windows 10, so this reports the real version.
+    unsafe { GetVersionExW(&mut v) }.is_ok() && (v.dwMajorVersion, v.dwBuildNumber) >= (10, 19041)
+}
+
 /// A file name in `dir` that does not exist yet.
 pub fn unique_path(dir: &std::path::Path, stem: &str, ext: &str) -> PathBuf {
     let mut p = dir.join(format!("{stem}.{ext}"));

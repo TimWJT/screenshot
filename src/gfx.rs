@@ -201,7 +201,7 @@ pub fn render_image(w: u32, h: u32, draw: impl FnOnce(&ID2D1RenderTarget)) -> Op
         draw(&rt);
         rt.EndDraw(None, None).ok()?;
         drop(rt);
-        let mut px = vec![0u8; (w * h * 4) as usize];
+        let mut px = vec![0u8; w as usize * h as usize * 4];
         bmp.CopyPixels(std::ptr::null(), w * 4, &mut px).ok()?;
         for a in px.iter_mut().skip(3).step_by(4) {
             *a = 255;
@@ -264,7 +264,7 @@ pub fn scale_image(img: &Image, pct: u32) -> Option<Image> {
         let src = g.wic.CreateBitmapFromMemory(img.w, img.h, &GUID_WICPixelFormat32bppBGR, img.w * 4, &img.px).ok()?;
         let scaler = g.wic.CreateBitmapScaler().ok()?;
         scaler.Initialize(&src, w, h, WICBitmapInterpolationModeHighQualityCubic).ok()?;
-        let mut px = vec![0u8; (w * h * 4) as usize];
+        let mut px = vec![0u8; w as usize * h as usize * 4];
         scaler.CopyPixels(std::ptr::null(), w * 4, &mut px).ok()?;
         for a in px.iter_mut().skip(3).step_by(4) {
             *a = 255;

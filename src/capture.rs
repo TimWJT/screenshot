@@ -26,10 +26,10 @@ impl Image {
 
     /// The `w`×`h` block at (x, y), which must lie inside the image.
     pub fn crop(&self, x: u32, y: u32, w: u32, h: u32) -> Image {
-        let mut px = Vec::with_capacity((w * h * 4) as usize);
+        let mut px = Vec::with_capacity(w as usize * h as usize * 4);
         for row in y..y + h {
-            let start = ((row * self.w + x) * 4) as usize;
-            px.extend_from_slice(&self.px[start..start + (w * 4) as usize]);
+            let start = (row as usize * self.w as usize + x as usize) * 4;
+            px.extend_from_slice(&self.px[start..start + w as usize * 4]);
         }
         Image { w, h, px }
     }

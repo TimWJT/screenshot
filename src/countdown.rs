@@ -69,6 +69,10 @@ pub fn start(secs: u32, full: bool) {
         let rgn = CreateRoundRectRgn(0, 0, size + 1, size + 1, size / 4, size / 4);
         SetWindowRgn(hwnd, Some(rgn), false);
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 225, LWA_ALPHA);
+        // Kept out of the screenshot even if the compositor is slow to take it off screen.
+        if crate::util::can_exclude_from_capture() {
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        }
         HWND_.with(|h| h.set(hwnd.0 as isize));
         SetTimer(Some(hwnd), TICK, 1000, None);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);

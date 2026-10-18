@@ -277,6 +277,8 @@ struct Overlay {
     annots: Vec<Annot>,
     undo: Vec<Vec<Annot>>,
     redo: Vec<Vec<Annot>>,
+    /// The redo steps a drawing being moved set aside, given back if the move is cancelled.
+    drag_redo: Vec<Vec<Annot>>,
     current: Option<Annot>,
     typing: bool,
     /// Text being edited again: where it sat in the stack, and how it was.
@@ -374,6 +376,7 @@ pub fn open(shot: Shot, full: bool) {
             annots: Vec::new(),
             undo: Vec::new(),
             redo: Vec::new(),
+            drag_redo: Vec::new(),
             current: None,
             typing: false,
             typing_orig: None,
@@ -404,7 +407,7 @@ fn close() {
     if let Some(o) = taken {
         let cfg = settings::get();
         if (cfg.color, cfg.size, cfg.fill) != (o.color, o.size, o.fill) {
-            settings::update(|c| {
+            let _ = settings::update(|c| {
                 c.color = o.color;
                 c.size = o.size;
                 c.fill = o.fill;
@@ -423,12 +426,21 @@ fn close() {
     }
 }
 
+/// The finished image, and the editor's window. None, after saying so, when it couldn't be made.
+fn exported() -> Option<(HWND, Image)> {
+    let (hwnd, img) = with(|o| Some((o.hwnd, o.export())))?;
+    if img.is_none() {
+        crate::error_box(hwnd, "Could not make the image. The selected area may be too big; try a smaller one.");
+    }
+    Some((hwnd, img?))
+}
+
 fn run(act: Act) {
     match act {
         Act::None => {}
         Act::Close => close(),
         Act::Copy => {
-            let Some((hwnd, img)) = with(|o| o.export().map(|i| (o.hwnd, i))) else { return };
+            let Some((hwnd, img)) = exported() else { return };
             let pct = settings::get().copy_scale;
             let scaled = if pct == 100 { None } else { gfx::scale_image(&img, pct) };
             if !gfx::copy_image(hwnd, scaled.as_ref().unwrap_or(&img)) {
@@ -442,7 +454,7 @@ fn run(act: Act) {
             crate::notify_copied(saved.as_deref());
         }
         Act::Save => {
-            let Some((hwnd, img)) = with(|o| o.export().map(|i| (o.hwnd, i))) else { return };
+            let Some((hwnd, img)) = exported() else { return };
             match crate::save_to_folder(&img) {
                 Ok(path) => {
                     close();
@@ -453,7 +465,7 @@ fn run(act: Act) {
             }
         }
         Act::SaveAs => {
-            let Some((hwnd, img)) = with(|o| o.export().map(|i| (o.hwnd, i))) else { return };
+            let Some((hwnd, img)) = exported() else { return };
             let cfg = settings::get();
             if let Some(path) = dialogs::save_as(hwnd, &cfg.save_path(), &crate::util::timestamp_name()) {
                 if let Err(e) = gfx::save_image(&img, &path) {
@@ -465,12 +477,8 @@ fn run(act: Act) {
             }
         }
         Act::Pin => {
-            let Some((img, x, y)) = with(|o| {
-                let r = o.region?;
-                o.export().map(|i| (i, r.l + o.shot.x, r.t + o.shot.y))
-            }) else {
-                return;
-            };
+            let Some((x, y)) = with(|o| o.region.map(|r| (r.l + o.shot.x, r.t + o.shot.y))) else { return };
+            let Some((_, img)) = exported() else { return };
             close();
             crate::pin_image(img, x, y);
         }
@@ -480,7 +488,7 @@ fn run(act: Act) {
             let picked = dialogs::choose_color(hwnd, color, &mut custom);
             // The dialog's own custom colours are kept even if it was cancelled, as Windows does.
             if custom != settings::get().custom_colors {
-                settings::update(|c| c.custom_colors = custom);
+                let _ = settings::update(|c| c.custom_colors = custom);
             }
             if let Some(c) = picked {
                 with(|o| {
@@ -539,12 +547,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if msg == WM_SYSKEYDOWN && vk == VK_F4 {
                 Act::Close
             } else {
-                let a = with(|o| o.on_key(vk));
-                if msg == WM_SYSKEYDOWN {
-                    run(a);
-                    return LRESULT(0);
-                }
-                a
+                with(|o| o.on_key(vk))
             }
         }
         WM_KEYUP if wp.0 as u16 == VK_SHIFT.0 => {
@@ -740,13 +743,12 @@ impl Overlay {
                 self.resize_selected();
             }
             Btn::Fill => {
-                self.fill = !self.fill;
-                if let Some(a) = self.selected.and_then(|i| self.annots.get(i)) {
-                    if a.tool.fillable() {
-                        let i = self.selected.unwrap();
-                        self.save_undo();
-                        self.annots[i].fill = self.fill;
-                    }
+                // With a shape selected, flip that shape, and carry its new fill on to the next.
+                let sel = self.selected.filter(|&i| self.annots.get(i).is_some_and(|a| a.tool.fillable()));
+                self.fill = !sel.map_or(self.fill, |i| self.annots[i].fill);
+                if let Some(i) = sel {
+                    self.save_undo();
+                    self.annots[i].fill = self.fill;
                 }
             }
             Btn::Color(i) => {
@@ -793,6 +795,12 @@ impl Overlay {
 
     fn save_undo(&mut self) {
         self.undo.push(self.annots.clone());
+        self.redo.clear();
+    }
+
+    /// For a new region: undo or redo would bring back drawings made for the old one.
+    fn forget_history(&mut self) {
+        self.undo.clear();
         self.redo.clear();
     }
 
@@ -978,6 +986,7 @@ impl Overlay {
                 } else if self.annots.is_empty() {
                     self.selected = None;
                     self.region = None;
+                    self.forget_history();
                     self.drag = Drag::NewRegion { ax: x, ay: y };
                 } else {
                     self.selected = None;
@@ -1012,7 +1021,14 @@ impl Overlay {
                 if self.region.is_none() {
                     self.update_hover();
                 }
-                self.hot = self.bar_hit(x, y).1;
+                let hot = self.bar_hit(x, y).1;
+                // Nothing else on screen follows the mouse, and repainting every monitor on
+                // every move is slow on a desktop too big for the GPU.
+                let magnifier = (self.region.is_none() && self.magnifier) || shift;
+                if hot == self.hot && !magnifier {
+                    return;
+                }
+                self.hot = hot;
             }
             Drag::NewRegion { .. } | Drag::Button(_) => {}
             Drag::MoveRegion { ax, ay, orig } => {
@@ -1070,7 +1086,7 @@ impl Overlay {
                     if !*moved {
                         *moved = true;
                         self.undo.push(self.annots.clone());
-                        self.redo.clear();
+                        self.drag_redo = std::mem::take(&mut self.redo);
                     }
                     *lx = x as f32;
                     *ly = y as f32;
@@ -1088,6 +1104,7 @@ impl Overlay {
             let _ = ReleaseCapture();
         }
         let drag = std::mem::replace(&mut self.drag, Drag::None);
+        self.drag_redo.clear();
         let mut act = Act::None;
         match drag {
             Drag::Button(b) => {
@@ -1142,6 +1159,7 @@ impl Overlay {
             Some(_) if self.annots.is_empty() => {
                 // Back to picking a region.
                 self.region = None;
+                self.forget_history();
                 self.tool = Tool::Select;
                 self.update_hover();
                 self.redraw();
@@ -1163,6 +1181,7 @@ impl Overlay {
                 if let Some(before) = self.undo.pop() {
                     self.annots = before;
                 }
+                self.redo = std::mem::take(&mut self.drag_redo);
             }
             _ => {}
         }
@@ -1221,11 +1240,16 @@ impl Overlay {
             if !matches!(self.drag, Drag::None) {
                 return self.on_right();
             }
+            if self.selected.take().is_some() {
+                self.redraw();
+                return Act::None;
+            }
             return Act::Close;
         }
 
-        // Undo or delete mid-drag would leave the drag holding the wrong drawing, or none.
-        if !matches!(self.drag, Drag::None) && matches!(vk, VK_Z | VK_Y | VK_DELETE | VK_BACK) {
+        // Keys mid-drag (undo, delete, nudging, fill) would change the drawings under it, and
+        // leave Esc nothing right to put back.
+        if !matches!(self.drag, Drag::None) {
             return Act::None;
         }
 
@@ -1237,7 +1261,7 @@ impl Overlay {
                 }
                 VK_F => self.region = Some(self.monitor_at(self.mx, self.my).0),
                 VK_A if ctrl => self.select_all(),
-                VK_C => return Act::CopyColor(self.shot.img.pixel(self.mx, self.my), true),
+                VK_C if !ctrl => return Act::CopyColor(self.shot.img.pixel(self.mx, self.my), true),
                 VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN => nudge_cursor(vk, if shift { 10 } else { 1 }),
                 _ => {}
             }
@@ -1824,6 +1848,99 @@ fn nudge_cursor(vk: VIRTUAL_KEY, n: i32) {
 mod tests {
     use super::*;
 
+    /// An editor on `shot` with a region picked and nothing drawn, without a window.
+    fn editor(shot: Shot) -> Overlay {
+        let (w, h) = (shot.img.w, shot.img.h);
+        let mons = vec![(Rc { l: 0, t: 0, r: w as i32, b: h as i32 }, 1.5)];
+        Overlay {
+            hwnd: HWND::default(),
+            rt: None,
+            gdi: None,
+            tiles: vec![],
+            shot,
+            wins: vec![],
+            mons,
+            region: Some(Rc { l: 400, t: 250, r: 1900, b: 1150 }),
+            hover: None,
+            mx: 1000,
+            my: 700,
+            drag: Drag::None,
+            tool: Tool::Rect,
+            color: 0xe53935,
+            size: 6.0,
+            fill: false,
+            annots: vec![],
+            undo: vec![],
+            redo: vec![],
+            drag_redo: vec![],
+            current: None,
+            typing: false,
+            typing_orig: None,
+            selected: None,
+            hot: Some(Btn::Tool(Tool::Arrow)),
+            magnifier: true,
+            wheel: 0,
+        }
+    }
+
+    fn blank(w: u32, h: u32) -> Shot {
+        Shot { x: 0, y: 0, img: Image { w, h, px: vec![255; (w * h * 4) as usize] } }
+    }
+
+    fn rect(x: f32, y: f32) -> Annot {
+        Annot { tool: Tool::Rect, color: 0xe53935, size: 6.0, fill: false, scale: 1.0, pts: vec![[x, y], [x + 100.0, y + 80.0]], text: String::new(), pixels: Default::default() }
+    }
+
+    #[test]
+    fn fill_flips_the_selected_shape() {
+        let mut o = editor(blank(2400, 1500));
+        o.annots = vec![rect(500.0, 300.0)];
+        o.annots[0].fill = true;
+        o.selected = Some(0);
+        o.press(Btn::Fill);
+        assert!(!o.annots[0].fill, "one press unfills a filled shape, whatever the next shape would get");
+        assert!(!o.fill);
+        assert_eq!(o.undo.len(), 1);
+    }
+
+    #[test]
+    fn esc_deselects_before_closing() {
+        let mut o = editor(blank(2400, 1500));
+        o.annots = vec![rect(500.0, 300.0)];
+        o.selected = Some(0);
+        assert!(matches!(o.on_key(VK_ESCAPE), Act::None));
+        assert_eq!(o.selected, None);
+        assert!(matches!(o.on_key(VK_ESCAPE), Act::Close));
+    }
+
+    #[test]
+    fn cancelled_move_puts_everything_back() {
+        let mut o = editor(blank(2400, 1500));
+        o.annots = vec![rect(500.0, 300.0)];
+        o.redo = vec![vec![], vec![]];
+        o.selected = Some(0);
+        o.drag = Drag::MoveAnnot { idx: 0, lx: 520.0, ly: 320.0, moved: false };
+        o.on_move(600, 400);
+        assert_eq!(o.annots[0].pts[0], [580.0, 380.0]);
+        // Keys mid-drag are ignored, so they can't push undo steps Esc would then undo instead.
+        assert!(matches!(o.on_key(VK_RIGHT), Act::None));
+        assert!(matches!(o.on_key(VK_F), Act::None));
+        o.on_key(VK_ESCAPE);
+        assert_eq!(o.annots[0].pts[0], [500.0, 300.0]);
+        assert_eq!((o.undo.len(), o.redo.len()), (0, 2), "the redo steps are still there");
+    }
+
+    #[test]
+    fn new_region_forgets_old_drawings() {
+        let mut o = editor(blank(2400, 1500));
+        o.tool = Tool::Select;
+        o.undo = vec![vec![rect(500.0, 300.0)]];
+        o.on_right();
+        assert_eq!(o.region, None);
+        assert!(o.undo.is_empty() && o.redo.is_empty(), "redo can't bring back drawings from the old region");
+    }
+
+
     /// Renders the editor off-screen to target/*.png so the UI can be looked at without
     /// opening a window or touching the mouse.
     #[test]
@@ -1844,35 +1961,7 @@ mod tests {
             }
         }
         let shot = Shot { x: 0, y: 0, img: Image { w, h, px } };
-        let mons = vec![(Rc { l: 0, t: 0, r: w as i32, b: h as i32 }, 1.5)];
-        let mut o = Overlay {
-            hwnd: HWND::default(),
-            rt: None,
-            gdi: None,
-            tiles: vec![],
-            shot,
-            wins: vec![],
-            mons,
-            region: Some(Rc { l: 400, t: 250, r: 1900, b: 1150 }),
-            hover: None,
-            mx: 1000,
-            my: 700,
-            drag: Drag::None,
-            tool: Tool::Rect,
-            color: 0xe53935,
-            size: 6.0,
-            fill: false,
-            annots: vec![],
-            undo: vec![],
-            redo: vec![],
-            current: None,
-            typing: false,
-            typing_orig: None,
-            selected: None,
-            hot: Some(Btn::Tool(Tool::Arrow)),
-            magnifier: true,
-            wheel: 0,
-        };
+        let mut o = editor(shot);
         let mk = |t: Tool, c: u32, pts: Vec<[f32; 2]>, text: &str| Annot { tool: t, color: c, size: 6.0, fill: false, scale: 1.5, pts, text: text.into(), pixels: Default::default() };
         o.annots = vec![
             mk(Tool::Rect, 0xe53935, vec![[450.0, 300.0], [800.0, 500.0]], ""),

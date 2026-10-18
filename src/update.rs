@@ -8,10 +8,14 @@ use std::sync::Mutex;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Networking::WinHttp::*;
-use windows::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
+use windows::Win32::Security::Cryptography::*;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::util::{from_wide, pcwstr, wide};
+
+/// The public half of the key releases are signed with, made by tools/make-signing-key.ps1:
+/// the P-256 point's X and Y, as hex.
+const SIGNING_KEY: &str = include_str!("../assets/update-key.pub");
 
 /// Redirects to the newest published release, `…/releases/tag/v1.2.3`.
 pub const PAGE: &str = "https://github.com/TimWJT/screenshot/releases/latest";
@@ -54,9 +58,12 @@ pub fn take() -> Vec<Done> {
 pub fn check(hwnd: HWND, msg: u32, manual: bool) {
     let h = hwnd.0 as isize;
     std::thread::spawn(move || {
-        let result = get(PAGE, false).and_then(|r| {
-            let to = r.location.unwrap_or_default();
-            release_from_url(&to).ok_or_else(|| "There are no releases yet.".to_string())
+        let result = get(PAGE, false).and_then(|r| match r.location.as_deref().and_then(release_from_url) {
+            Some(rel) => Ok(rel),
+            // GitHub sends /releases/latest to the releases list when there are none.
+            None if (300..400).contains(&r.status) => Err("There are no releases yet.".to_string()),
+            // Not GitHub's answer at all: most likely a hotel or café network's sign-in page.
+            None => Err(format!("GitHub gave an unexpected answer (HTTP {}). If this network has a sign-in page, sign in first.", r.status)),
         });
         finish(h, msg, Done::Checked { manual, result });
     });
@@ -73,27 +80,51 @@ fn fetch_installer(rel: &Release) -> Result<std::path::PathBuf, String> {
     if r.status != 200 {
         return Err(format!("GitHub has no installer for {} (HTTP {}).", rel.version, r.status));
     }
-    // The release workflow publishes the installer's SHA-256 next to it; an installer that
-    // doesn't match it (cut short, or changed on the way) is never run.
-    let sum = get(&format!("{}.sha256", rel.setup_url()), true)?;
-    if sum.status != 200 {
-        return Err(format!("GitHub has no checksum for the {} installer (HTTP {}), so it can't be checked.", rel.version, sum.status));
+    // The release workflow signs the installer with a key that never leaves it. An installer
+    // without a matching signature (cut short, changed on the way, or put on GitHub by someone
+    // else) is never run.
+    let sig = get(&format!("{}.sig", rel.setup_url()), true)?;
+    if sig.status != 200 {
+        return Err(format!("GitHub has no signature for the {} installer (HTTP {}), so it can't be checked.", rel.version, sig.status));
     }
-    if !matches_checksum(&r.body, &sum.body) {
-        return Err("The downloaded installer doesn't match its checksum, so it wasn't run. Try again later.".into());
+    if !signed(SIGNING_KEY, &r.body, &sig.body) {
+        return Err("The downloaded installer isn't signed by Screenshot's release key, so it wasn't run. Try again later.".into());
     }
     let path = std::env::temp_dir().join(format!("Screenshot_{}_x64-setup.exe", rel.version));
     std::fs::write(&path, r.body).map_err(|e| format!("Could not save the installer: {e}"))?;
     Ok(path)
 }
 
-/// Does `data` hash to the SHA-256 at the start of `sum` ("<64 hex digits>  <file name>")?
-fn matches_checksum(data: &[u8], sum: &[u8]) -> bool {
-    let want = String::from_utf8_lossy(sum).split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+/// Is `sig` (hex) the ECDSA P-256 signature, by `key` (hex X and Y), of `data`'s SHA-256?
+fn signed(key: &str, data: &[u8], sig: &[u8]) -> bool {
+    let (Some(key), Some(sig)) = (from_hex::<64>(key), from_hex::<64>(&String::from_utf8_lossy(sig))) else { return false };
     let mut hash = [0u8; 32];
-    let ok = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut hash) }.is_ok();
-    let got: String = hash.iter().map(|b| format!("{b:02x}")).collect();
-    ok && want.len() == 64 && want == got
+    unsafe {
+        if BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut hash).is_err() {
+            return false;
+        }
+        let blob: Vec<u8> = [BCRYPT_ECDSA_PUBLIC_P256_MAGIC.to_le_bytes(), 32u32.to_le_bytes()].concat().into_iter().chain(key).collect();
+        let mut handle = BCRYPT_KEY_HANDLE::default();
+        if BCryptImportKeyPair(BCRYPT_ECDSA_P256_ALG_HANDLE, None, BCRYPT_ECCPUBLIC_BLOB, &mut handle, &blob, 0).is_err() {
+            return false;
+        }
+        let ok = BCryptVerifySignature(handle, None, &hash, &sig, BCRYPT_FLAGS(0)).is_ok();
+        let _ = BCryptDestroyKey(handle);
+        ok
+    }
+}
+
+/// `N` bytes written as 2×`N` hex digits, ignoring whitespace around them.
+fn from_hex<const N: usize>(s: &str) -> Option<[u8; N]> {
+    let s = s.trim().as_bytes();
+    if s.len() != N * 2 {
+        return None;
+    }
+    let mut out = [0u8; N];
+    for (o, pair) in out.iter_mut().zip(s.chunks(2)) {
+        *o = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(out)
 }
 
 /// Delete installers that earlier updates downloaded. One can't delete itself while it runs,
@@ -143,6 +174,9 @@ impl Drop for Handle {
         }
     }
 }
+
+/// Far more than the installer needs; anything bigger isn't it.
+const MAX_BODY: usize = 64 << 20;
 
 /// HTTPS GET. The error is a message ready to show.
 fn get(url: &str, follow_redirects: bool) -> Result<Response, String> {
@@ -196,6 +230,9 @@ fn get(url: &str, follow_redirects: bool) -> Result<Response, String> {
                     break;
                 }
                 body.extend_from_slice(&buf[..n as usize]);
+                if body.len() > MAX_BODY {
+                    return Err("The download is far bigger than an installer should be, so it was stopped.".into());
+                }
             }
         }
         Ok(Response { status, location, body })
@@ -216,12 +253,20 @@ mod tests {
     }
 
     #[test]
-    fn checks_checksums() {
-        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-        assert!(matches_checksum(b"abc", format!("{abc}  setup.exe\n").as_bytes()));
-        assert!(matches_checksum(b"abc", abc.to_uppercase().as_bytes()), "either case");
-        assert!(!matches_checksum(b"abd", abc.as_bytes()));
-        assert!(!matches_checksum(b"abc", b""), "no checksum is no match");
+    fn checks_signatures() {
+        // A throwaway key, and its signature of "abc", made with .NET's ECDsa as the release does.
+        let key = "8dd650ebbd6abe6e8d7bf463f075cb43e19ddc4485a1626bd476e05c050819d7835b0ce4c29f08e213588333480c8d0029266d71c407ea610619c04176dad8de";
+        let sig = "3aba341eab8169e757d193290af36a60c5832af0c440e3a270cbacad43728457f579042761dfa4228cf9e2783203f72d282d5e4f1673107cad560503a5457aef";
+        assert!(signed(key, b"abc", sig.as_bytes()));
+        assert!(signed(key, b"abc", format!("{}\n", sig.to_uppercase()).as_bytes()), "either case, trailing newline");
+        assert!(!signed(key, b"abd", sig.as_bytes()), "different file");
+        assert!(!signed(SIGNING_KEY, b"abc", sig.as_bytes()), "signed with a different key");
+        assert!(!signed(key, b"abc", b""), "no signature is no match");
+        assert!(!signed(key, b"abc", &sig.as_bytes()[..126]));
+        // Bytes 1 to 200, signed by tools/sign-release.ps1 with the real key: the built-in key is
+        // the one releases are signed with.
+        let real = "32a270983ad9ad9a4d20df1a345be95db37b06e3388c04c22a05378381f22b1ca4b23592b87ecca38eb11b889fb4ec29890d22190d2b5ae74cc1619da37392d6";
+        assert!(signed(SIGNING_KEY, &(1..=200u8).collect::<Vec<_>>(), real.as_bytes()));
     }
 
     #[test]
@@ -245,15 +290,15 @@ mod tests {
         assert_eq!(setup.status, 200);
         assert!(setup.body.starts_with(b"MZ"), "not an exe");
         println!("installer: {} bytes", setup.body.len());
-        // Releases from before checksums were published must be refused, not run unchecked.
+        // Releases from before signatures were published must be refused, not run unchecked.
         match fetch_installer(&rel) {
             Ok(path) => {
                 assert!(std::fs::read(&path).unwrap().starts_with(b"MZ"));
                 let _ = std::fs::remove_file(path);
-                println!("checksum matched");
+                println!("signature matched");
             }
             Err(e) => {
-                assert!(e.contains("no checksum"), "{e}");
+                assert!(e.contains("no signature"), "{e}");
                 println!("refused: {e}");
             }
         }

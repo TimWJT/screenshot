@@ -65,6 +65,8 @@ const CMD_UPDATE: usize = 11;
 static MAIN: AtomicIsize = AtomicIsize::new(0);
 /// The single-instance mutex, let go of just before running an update's installer.
 static INSTANCE: AtomicIsize = AtomicIsize::new(0);
+/// Its name. installer\screenshot.iss waits on the same name (AppMutex).
+const INSTANCE_NAME: PCWSTR = w!("TimWJT.Screenshot.Instance");
 
 thread_local! {
     static PENDING_FULL: Cell<bool> = const { Cell::new(false) };
@@ -504,20 +506,27 @@ fn run_installer(path: &std::path::Path) {
     match std::process::Command::new(path).args(["/SILENT", "/NORESTART"]).spawn() {
         Ok(_) => unsafe {
             for class in [overlay::CLASS, pin::CLASS] {
-                let mut after: Option<HWND> = None;
-                while let Ok(h) = FindWindowExW(None, after, class, None) {
-                    let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
-                    after = Some(h);
-                }
+                close_windows(class);
             }
             let _ = DestroyWindow(main_hwnd());
         },
         Err(e) => {
             DOWNLOADING.with(|d| d.set(false));
-            if let Ok(m) = unsafe { CreateMutexW(None, false, w!("TimWJT.Screenshot.Instance")) } {
+            if let Ok(m) = unsafe { CreateMutexW(None, false, INSTANCE_NAME) } {
                 INSTANCE.store(m.0 as isize, Ordering::Relaxed);
             }
             error_box(HWND::default(), &format!("Could not start the installer.\n\n{e}"));
+        }
+    }
+}
+
+/// Ask every top-level window of `class`, in any process, to close.
+fn close_windows(class: PCWSTR) {
+    unsafe {
+        let mut after: Option<HWND> = None;
+        while let Ok(h) = FindWindowExW(None, after, class, None) {
+            let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+            after = Some(h);
         }
     }
 }
@@ -527,11 +536,7 @@ fn quit_running() {
     let classes = [MAIN_CLASS, overlay::CLASS, pin::CLASS];
     unsafe {
         for class in classes {
-            let mut after: Option<HWND> = None;
-            while let Ok(h) = FindWindowExW(None, after, class, None) {
-                let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
-                after = Some(h);
-            }
+            close_windows(class);
         }
         for _ in 0..50 {
             if classes.iter().all(|&c| FindWindowW(c, None).is_err()) {
@@ -972,7 +977,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 /// If another copy is already running, hand it our arguments and return true.
 fn forward_to_running(raw_args: &[String]) -> bool {
     unsafe {
-        let mutex = CreateMutexW(None, false, w!("TimWJT.Screenshot.Instance"));
+        let mutex = CreateMutexW(None, false, INSTANCE_NAME);
         if GetLastError() != ERROR_ALREADY_EXISTS {
             // Keep the handle open for the life of the process.
             if let Ok(m) = mutex {
@@ -981,7 +986,18 @@ fn forward_to_running(raw_args: &[String]) -> bool {
             return false;
         }
     }
-    send_to_tray(COPYDATA_ARGS, &raw_args.join("\n"));
+    // The running copy may have only just started and not made its window yet.
+    for _ in 0..20 {
+        if unsafe { FindWindowW(MAIN_CLASS, None) }.is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if send_to_tray(COPYDATA_ARGS, &raw_args.join("\n")) {
+        return true;
+    }
+    // Hung, or running as administrator, which Windows doesn't let this copy talk to.
+    error_box(HWND::default(), "Screenshot is already running but isn't responding.\n\nIf it was started as administrator, start this one the same way, or close it from the tray first.");
     true
 }
 
@@ -1059,7 +1075,7 @@ fn main() {
     }
 
     if first_run {
-        settings::update(|_| {});
+        let _ = settings::update(|_| {});
         let keys = shortcut_text();
         tray_balloon(
             "Screenshot is in your tray",
