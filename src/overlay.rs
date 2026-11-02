@@ -135,7 +135,7 @@ enum Act {
     Pin,
     Close,
     PickColor,
-    /// Copy a pixel's hex code; close too when no region is picked yet.
+    /// Copy a colour's hex code; close too when it's true (a tap of C before a region is picked).
     CopyColor(u32, bool),
 }
 
@@ -289,7 +289,18 @@ struct Overlay {
     magnifier: bool,
     /// Scrolling not yet acted on: touchpads send many small steps per notch.
     wheel: i32,
+    /// C is held: the magnifier shows, a click copies the colour and scrolling changes `sample`.
+    pick: bool,
+    /// Something was clicked or scrolled during this hold, so letting go of C copies nothing.
+    pick_used: bool,
+    /// Width of the square of pixels a colour pick averages: 1, 3, 5 … SAMPLE_MAX.
+    sample: i32,
+    /// "Copied #RRGGBB", its colour and where it was copied, shown briefly near the cursor.
+    toast: Option<(String, u32, i32, i32)>,
 }
+
+const SAMPLE_MAX: i32 = 15;
+const TIMER_TOAST: usize = 1;
 
 thread_local! {
     static OVERLAY: RefCell<Option<Overlay>> = const { RefCell::new(None) };
@@ -384,6 +395,10 @@ pub fn open(shot: Shot, full: bool) {
             hot: None,
             magnifier: cfg.magnifier,
             wheel: 0,
+            pick: false,
+            pick_used: false,
+            sample: 1,
+            toast: None,
         };
         if full {
             o.region = Some(o.monitor_at(mx, my).0);
@@ -507,8 +522,11 @@ fn run(act: Act) {
             }
             if done {
                 close();
+                crate::notify_color(&hex);
+            } else {
+                // The editor stays open, so say so right there rather than in a notification.
+                with(|o| o.show_toast(format!("Copied {hex}"), rgb));
             }
-            crate::notify_color(&hex);
         }
     }
 }
@@ -552,6 +570,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_KEYUP if wp.0 as u16 == VK_SHIFT.0 => {
             with(|o| o.redraw());
+            Act::None
+        }
+        WM_KEYUP if wp.0 as u16 == VK_C.0 => with(|o| o.end_pick()),
+        // Switched away with C still held: it'll never see C come up.
+        WM_KILLFOCUS => {
+            with(|o| {
+                o.pick = false;
+                o.redraw();
+            });
+            Act::None
+        }
+        WM_TIMER if wp.0 == TIMER_TOAST => {
+            let _ = KillTimer(Some(hwnd), TIMER_TOAST);
+            with(|o| {
+                o.toast = None;
+                o.redraw();
+            });
             Act::None
         }
         // Swallow Alt on its own so it does not enter menu mode on a window with no menu.
@@ -603,6 +638,49 @@ impl Overlay {
 
     fn screen(&self) -> Rc {
         Rc { l: 0, t: 0, r: self.shot.img.w as i32, b: self.shot.img.h as i32 }
+    }
+
+    // ---- colour picking ------------------------------------------------------------------
+
+    /// The colour a pick at (x, y) copies: that pixel, or the average of the square around it.
+    fn sampled(&self, x: i32, y: i32) -> u32 {
+        self.shot.img.average(x, y, self.sample)
+    }
+
+    /// C went down. Key repeats while it's held change nothing.
+    fn start_pick(&mut self) {
+        if !self.pick {
+            self.pick = true;
+            self.pick_used = false;
+        }
+    }
+
+    /// C came up. A tap, with no click or scroll while it was held, copies the colour under
+    /// the cursor; before a region is picked that also closes, as a quick way to grab a colour.
+    fn end_pick(&mut self) -> Act {
+        if !std::mem::replace(&mut self.pick, false) {
+            return Act::None;
+        }
+        self.redraw();
+        if self.pick_used {
+            return Act::None;
+        }
+        Act::CopyColor(self.sampled(self.mx, self.my), self.region.is_none())
+    }
+
+    /// Scrolling with C held: a bigger or smaller square to average.
+    fn change_sample(&mut self, steps: i32) {
+        self.sample = (self.sample + steps * 2).clamp(1, SAMPLE_MAX);
+        self.pick_used = true;
+        self.redraw();
+    }
+
+    fn show_toast(&mut self, text: String, rgb: u32) {
+        self.toast = Some((text, rgb, self.mx, self.my));
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_TOAST, 1500, None);
+        }
+        self.redraw();
     }
 
     fn monitor_at(&self, x: i32, y: i32) -> (Rc, f32) {
@@ -937,6 +1015,12 @@ impl Overlay {
     fn on_down(&mut self, x: i32, y: i32, dbl: bool) -> Act {
         self.mx = x;
         self.my = y;
+        if self.pick {
+            // A click while C is held copies, whatever is under it, and keeps the editor open
+            // for picking another.
+            self.pick_used = true;
+            return Act::CopyColor(self.sampled(x, y), false);
+        }
         unsafe {
             SetCapture(self.hwnd);
         }
@@ -1024,7 +1108,7 @@ impl Overlay {
                 let hot = self.bar_hit(x, y).1;
                 // Nothing else on screen follows the mouse, and repainting every monitor on
                 // every move is slow on a desktop too big for the GPU.
-                let magnifier = (self.region.is_none() && self.magnifier) || shift;
+                let magnifier = (self.region.is_none() && self.magnifier) || shift || self.pick;
                 if hot == self.hot && !magnifier {
                     return;
                 }
@@ -1189,7 +1273,7 @@ impl Overlay {
     }
 
     fn on_wheel(&mut self, delta: i16) {
-        if self.region.is_none() || self.tool == Tool::Select {
+        if !self.pick && (self.region.is_none() || self.tool == Tool::Select) {
             return;
         }
         // One step per full notch (120), however finely the device reports it.
@@ -1199,6 +1283,10 @@ impl Overlay {
             return;
         }
         self.wheel -= steps * WHEEL_DELTA as i32;
+        if self.pick {
+            self.change_sample(steps);
+            return;
+        }
         self.size = (self.size + steps as f32).clamp(1.0, 40.0);
         self.resize_selected();
         self.redraw();
@@ -1261,7 +1349,7 @@ impl Overlay {
                 }
                 VK_F => self.region = Some(self.monitor_at(self.mx, self.my).0),
                 VK_A if ctrl => self.select_all(),
-                VK_C if !ctrl => return Act::CopyColor(self.shot.img.pixel(self.mx, self.my), true),
+                VK_C if !ctrl => self.start_pick(),
                 VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN => nudge_cursor(vk, if shift { 10 } else { 1 }),
                 _ => {}
             }
@@ -1287,7 +1375,7 @@ impl Overlay {
 
         match vk {
             VK_RETURN => return Act::Copy,
-            VK_C => return Act::CopyColor(self.shot.img.pixel(self.mx, self.my), false),
+            VK_C => self.start_pick(),
             VK_DELETE | VK_BACK => {
                 if let Some(i) = self.selected.take() {
                     self.save_undo();
@@ -1328,6 +1416,9 @@ impl Overlay {
     }
 
     fn cursor(&self) -> PCWSTR {
+        if self.pick {
+            return IDC_CROSS;
+        }
         if self.bar_hit(self.mx, self.my).0 {
             return IDC_ARROW;
         }
@@ -1547,9 +1638,39 @@ impl Overlay {
         let picking = self.region.is_none() || matches!(self.drag, Drag::NewRegion { .. } | Drag::Resize { .. });
         // Shift also squares shapes, snaps lines and types capitals: no magnifier in the way then.
         let shift = key_down(VK_SHIFT) && !self.typing && !matches!(self.drag, Drag::Draw | Drag::MoveAnnot { .. });
-        if (picking && self.magnifier) || shift {
+        if (picking && self.magnifier) || shift || self.pick {
             self.magnifier(rt, s);
         }
+        if let Some((text, rgb, x, y)) = &self.toast {
+            self.toast(rt, text, *rgb, *x, *y, s);
+        }
+    }
+
+    /// "Copied #RRGGBB" with a swatch, up and to the right of where it was copied.
+    unsafe fn toast(&self, rt: &ID2D1RenderTarget, text: &str, rgb: u32, x: i32, y: i32, s: f32) {
+        let (mon, _) = self.monitor_at(x, y);
+        let est_w = 170.0 * s;
+        let lh = 24.0 * s;
+        let mut lx = x as f32 + 16.0 * s;
+        let mut ly = y as f32 - 16.0 * s - lh;
+        if lx + est_w > mon.r as f32 {
+            lx = x as f32 - 16.0 * s - est_w;
+        }
+        if ly < mon.t as f32 {
+            ly = y as f32 + 16.0 * s;
+        }
+        self.label_with_swatch(rt, text, rgb, lx, ly, s);
+    }
+
+    /// A label followed by a square of `rgb`. Its width and height.
+    unsafe fn label_with_swatch(&self, rt: &ID2D1RenderTarget, text: &str, rgb: u32, x: f32, y: f32, s: f32) -> (f32, f32) {
+        let (lw, lh) = self.label(rt, text, x, y, s);
+        let sw = lh - 6.0 * s;
+        let sx = x + lw + 4.0 * s;
+        let sr = rf(sx, y + 3.0 * s, sx + sw, y + 3.0 * s + sw);
+        rt.FillRectangle(&sr, &brush(rt, rgb, 1.0));
+        rt.DrawRectangle(&sr, &brush(rt, contrast(rgb), 0.6), 1.0, None);
+        (lw + 4.0 * s + sw, lh)
     }
 
     unsafe fn label(&self, rt: &ID2D1RenderTarget, text: &str, x: f32, y: f32, s: f32) -> (f32, f32) {
@@ -1766,7 +1887,8 @@ impl Overlay {
         let cell = (8.0 * s).round();
         let size = cells as f32 * cell;
         let (mon, _) = self.monitor_at(mx, my);
-        let label_h = 24.0 * s;
+        // The coordinates label, and the hint under it while C is held.
+        let label_h = if self.pick { 50.0 } else { 24.0 } * s;
         let mut x = mx as f32 + 22.0 * s;
         let mut y = my as f32 + 22.0 * s;
         if x + size > mon.r as f32 {
@@ -1797,17 +1919,24 @@ impl Overlay {
         rt.FillRectangle(&rf(x, y + c0, x + size, y + c0 + cell), &cross);
         rt.FillRectangle(&rf(x + c0, y, x + c0 + cell, y + size), &cross);
         rt.DrawRectangle(&rf(x + c0, y + c0, x + c0 + cell, y + c0 + cell), &brush(rt, 0xffffff, 1.0), 1.0, None);
+        if self.sample > 1 {
+            // The square a pick averages, outlined dark then light so it shows on any colour.
+            let a = (half - self.sample / 2) as f32 * cell;
+            let b = a + self.sample as f32 * cell;
+            let sq = rf(x + a, y + a, x + b, y + b);
+            rt.DrawRectangle(&sq, &brush(rt, 0x000000, 0.8), 3.0 * s, None);
+            rt.DrawRectangle(&sq, &brush(rt, 0xffffff, 1.0), 1.5 * s, None);
+        }
         rt.DrawRectangle(&dest, &brush(rt, 0xffffff, 0.9), 1.0, None);
 
-        let rgb = self.shot.img.pixel(mx, my);
-        let text = format!("{}, {}   #{:06X}", mx + self.shot.x, my + self.shot.y, rgb);
+        let rgb = self.sampled(mx, my);
+        let avg = if self.sample > 1 { format!("   {0}×{0} average", self.sample) } else { String::new() };
+        let text = format!("{}, {}   #{:06X}{avg}", mx + self.shot.x, my + self.shot.y, rgb);
         let ly = y + size + 4.0 * s;
-        let (lw, lh) = self.label(rt, &text, x, ly, s);
-        let sw = lh - 6.0 * s;
-        let sx = x + lw + 4.0 * s;
-        let sr = rf(sx, ly + 3.0 * s, sx + sw, ly + 3.0 * s + sw);
-        rt.FillRectangle(&sr, &brush(rt, rgb, 1.0));
-        rt.DrawRectangle(&sr, &brush(rt, contrast(rgb), 0.6), 1.0, None);
+        let (_, lh) = self.label_with_swatch(rt, &text, rgb, x, ly, s);
+        if self.pick {
+            self.label(rt, "Click to copy · scroll to average more pixels", x, ly + lh + 2.0 * s, s);
+        }
     }
 }
 
@@ -1880,6 +2009,10 @@ mod tests {
             hot: Some(Btn::Tool(Tool::Arrow)),
             magnifier: true,
             wheel: 0,
+            pick: false,
+            pick_used: false,
+            sample: 1,
+            toast: None,
         }
     }
 
@@ -1941,6 +2074,69 @@ mod tests {
     }
 
 
+    /// Four pixels left to right: red, green, blue, white; the rest black.
+    fn stripes() -> Shot {
+        let (w, h) = (2400u32, 1500u32);
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        for (i, rgb) in [0xff0000u32, 0x00ff00, 0x0000ff, 0xffffff].iter().enumerate() {
+            let p = ((700 * w + 999 + i as u32) * 4) as usize;
+            px[p] = (rgb & 255) as u8;
+            px[p + 1] = (rgb >> 8 & 255) as u8;
+            px[p + 2] = (rgb >> 16) as u8;
+        }
+        Shot { x: 0, y: 0, img: Image { w, h, px } }
+    }
+
+    #[test]
+    fn tapping_c_copies_the_pixel_under_the_cursor() {
+        let mut o = editor(stripes());
+        assert!(matches!(o.on_key(VK_C), Act::None), "nothing until C comes up");
+        assert!(o.pick, "holding C shows the magnifier");
+        o.on_key(VK_C); // a key repeat
+        assert!(matches!(o.end_pick(), Act::CopyColor(0x00ff00, false)), "the editor stays open after selecting");
+        assert!(!o.pick);
+        assert!(matches!(o.end_pick(), Act::None), "a stray key-up copies nothing");
+
+        o.region = None;
+        o.on_key(VK_C);
+        assert!(matches!(o.end_pick(), Act::CopyColor(0x00ff00, true)), "before selecting, a tap also closes");
+    }
+
+    #[test]
+    fn hold_c_scroll_and_click_copies_an_average() {
+        let mut o = editor(stripes());
+        o.on_key(VK_C);
+        o.on_wheel(120);
+        assert_eq!(o.sample, 3);
+        assert_eq!(o.size, 6.0, "scrolling with C held leaves the pen size alone");
+        // 3×3 around (1000, 700): red, green and blue once each, six black.
+        let want = o.shot.img.average(1000, 700, 3);
+        assert_eq!(want, 0x1c1c1c);
+        assert!(matches!(o.on_down(1000, 700, false), Act::CopyColor(c, false) if c == want));
+        assert!(matches!(o.drag, Drag::None), "the click didn't start drawing");
+        assert!(o.annots.is_empty());
+        assert!(matches!(o.end_pick(), Act::None), "letting go after clicking copies nothing more");
+
+        o.on_key(VK_C);
+        for _ in 0..20 {
+            o.on_wheel(120);
+        }
+        assert_eq!(o.sample, SAMPLE_MAX);
+        for _ in 0..20 {
+            o.on_wheel(-120);
+        }
+        assert_eq!(o.sample, 1);
+        assert!(matches!(o.end_pick(), Act::None), "letting go after scrolling copies nothing");
+    }
+
+    #[test]
+    fn average_leaves_out_what_is_off_the_image() {
+        let img = Image { w: 2, h: 1, px: vec![0, 0, 255, 255, 255, 0, 0, 255] };
+        assert_eq!(img.average(0, 0, 3), 0x800080, "red and blue, nothing for the missing pixels");
+        assert_eq!(img.average(0, 0, 1), 0xff0000);
+        assert_eq!(img.average(-10, -10, 3), 0);
+    }
+
     /// Renders the editor off-screen to target/*.png so the UI can be looked at without
     /// opening a window or touching the mouse.
     #[test]
@@ -1989,6 +2185,16 @@ mod tests {
             gfx::save_image(&img, std::path::Path::new(&format!("target/{name}.png"))).unwrap();
         };
         render(&mut o, "scene-edit");
+
+        o.typing = false;
+        o.pick = true;
+        o.sample = 5;
+        o.toast = Some(("Copied #5A3C8F".into(), 0x5a3c8f, 1000, 700));
+        render(&mut o, "scene-colour-pick");
+        o.pick = false;
+        o.sample = 1;
+        o.toast = None;
+        o.typing = true;
 
         o.typing = false;
         o.current = None;

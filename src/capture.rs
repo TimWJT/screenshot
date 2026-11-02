@@ -24,6 +24,29 @@ impl Image {
         (self.px[i + 2] as u32) << 16 | (self.px[i + 1] as u32) << 8 | self.px[i] as u32
     }
 
+    /// The average colour of the `n`×`n` square centred on (x, y), leaving out any part of it
+    /// outside the image. 0xRRGGBB.
+    pub fn average(&self, x: i32, y: i32, n: i32) -> u32 {
+        let half = n / 2;
+        let (l, t) = ((x - half).max(0), (y - half).max(0));
+        let (r, b) = ((x - half + n).min(self.w as i32), (y - half + n).min(self.h as i32));
+        let (mut sum, mut count) = ([0u64; 3], 0u64);
+        for py in t..b {
+            for px in l..r {
+                let c = self.pixel(px, py);
+                sum[0] += (c >> 16) as u64 & 255;
+                sum[1] += (c >> 8) as u64 & 255;
+                sum[2] += c as u64 & 255;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return 0;
+        }
+        let avg = |s: u64| ((s + count / 2) / count) as u32;
+        avg(sum[0]) << 16 | avg(sum[1]) << 8 | avg(sum[2])
+    }
+
     /// The `w`×`h` block at (x, y), which must lie inside the image.
     pub fn crop(&self, x: u32, y: u32, w: u32, h: u32) -> Image {
         let mut px = Vec::with_capacity(w as usize * h as usize * 4);

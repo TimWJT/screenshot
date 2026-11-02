@@ -44,7 +44,7 @@ Running `screenshot.exe` also starts a capture, and puts the app in the tray if 
 | **Save** | `Ctrl`+`S` saves a PNG straight to `Pictures\Screenshots` and closes; click the notification to see it in its folder. `Ctrl`+`Shift`+`S` picks a name, folder, or JPEG. Optionally every copied screenshot is also saved there automatically. |
 | **Pin** | `Ctrl`+`P` leaves the screenshot floating on top of everything. Drag it around, scroll to zoom, `Ctrl`+scroll for transparency, double-click or `Esc` to close. Pins close when you exit the tray app. |
 | **Delay** | Tray menu → *Capture after a delay* gives a 3, 5 or 10 second countdown, for menus and tooltips that close when you press a key. |
-| **Pick a colour** | Press `C` to copy the hex code of the pixel under the cursor. Before selecting, this also closes the screenshot; after, the editor stays open. |
+| **Pick a colour** | Hold `C` to bring up the magnifier, then click a pixel to copy its hex code. Scroll while holding `C` to average a bigger square of pixels (3×3 up to 15×15), handy for noisy or anti-aliased spots. A "Copied #RRGGBB" label shows by the cursor, and you can click again to pick more. A quick tap of `C` copies whatever is under the cursor; before selecting, a tap also closes the screenshot. |
 | **Multi-monitor and high DPI** | Captures every monitor at full resolution. Toolbar and drawing sizes follow each monitor's scale. |
 
 ## Keyboard
@@ -57,6 +57,7 @@ While selecting:
 | `F` | Select the whole monitor |
 | `Ctrl`+`A` | Select the monitor without the taskbar; again to include it |
 | `C` | Copy the colour under the cursor |
+| hold `C` + click | Copy the clicked colour; scroll to average more pixels |
 | hold `Shift` | Show the magnifier |
 | Arrow keys | Move the cursor 1 px (`Shift`: 10 px) |
 | `Esc` / right-click | Cancel |
@@ -74,6 +75,7 @@ Once something is selected:
 | `Shift` while drawing | Straight lines at 45° steps, squares and circles |
 | `Ctrl`+`Z` / `Ctrl`+`Y` | Undo / redo |
 | `Delete` | Delete the selected drawing |
+| hold `C` + click | Copy the clicked colour (scroll to average more pixels); tap `C` for the one under the cursor |
 | Arrow keys | Move the selection or the selected drawing (`Shift`: 10 px) |
 | `Enter` / `Ctrl`+`C` | Copy and close |
 | `Ctrl`+`S` | Save to the screenshots folder and close |
