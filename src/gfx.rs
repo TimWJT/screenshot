@@ -145,8 +145,12 @@ fn bitmap_props() -> D2D1_BITMAP_PROPERTIES {
 
 /// A Direct2D bitmap of the sub-rectangle (x, y, w, h) of `img`.
 pub fn bitmap_of(rt: &ID2D1RenderTarget, img: &Image, x: u32, y: u32, w: u32, h: u32) -> Option<ID2D1Bitmap> {
+    // Direct2D reads `h` rows of `stride` bytes from `start`, so the rectangle must fit.
+    if w == 0 || h == 0 || x.checked_add(w)? > img.w || y.checked_add(h)? > img.h {
+        return None;
+    }
     let stride = img.w * 4;
-    let start = (y * stride + x * 4) as usize;
+    let start = y as usize * stride as usize + x as usize * 4;
     unsafe {
         rt.CreateBitmap(
             D2D_SIZE_U { width: w, height: h },

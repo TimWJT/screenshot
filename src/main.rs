@@ -390,8 +390,17 @@ fn run_capture(full: bool) {
         overlay::warm_gpu();
         settings::load();
         match capture::grab_screen() {
-            Some(shot) => overlay::open(shot, full),
-            None => dim::close(),
+            Some(shot) => {
+                overlay::open(shot, full);
+                if !overlay::is_open() {
+                    dim::close();
+                    error_box(HWND::default(), "Could not open the capture window. Try again; if it keeps failing, restart Screenshot.");
+                }
+            }
+            None => {
+                dim::close();
+                error_box(HWND::default(), "Could not capture the screen. Windows refused to copy it; try again in a moment.");
+            }
         }
         // Checked before every wait rather than on a posted message: a dialog's own message
         // loop would swallow that message and leave the process running with nothing on screen.

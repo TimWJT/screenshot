@@ -48,7 +48,12 @@ impl Image {
     }
 
     /// The `w`×`h` block at (x, y), which must lie inside the image.
+    /// The sub-rectangle (x, y, w, h), clamped to the image.
     pub fn crop(&self, x: u32, y: u32, w: u32, h: u32) -> Image {
+        let x = x.min(self.w);
+        let y = y.min(self.h);
+        let w = w.min(self.w - x);
+        let h = h.min(self.h - y);
         let mut px = Vec::with_capacity(w as usize * h as usize * 4);
         for row in y..y + h {
             let start = (row as usize * self.w as usize + x as usize) * 4;

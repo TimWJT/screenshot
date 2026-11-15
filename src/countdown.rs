@@ -67,7 +67,10 @@ pub fn start(secs: u32, full: bool) {
             return;
         };
         let rgn = CreateRoundRectRgn(0, 0, size + 1, size + 1, size / 4, size / 4);
-        SetWindowRgn(hwnd, Some(rgn), false);
+        // On success the window owns the region; otherwise it's still ours to free.
+        if SetWindowRgn(hwnd, Some(rgn), false) == 0 {
+            let _ = DeleteObject(rgn.into());
+        }
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 225, LWA_ALPHA);
         // Kept out of the screenshot even if the compositor is slow to take it off screen.
         if crate::util::can_exclude_from_capture() {

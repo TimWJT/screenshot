@@ -141,7 +141,14 @@ pub fn clean_up() {
 
 /// Is `latest` ("0.2.0") newer than `current`?
 pub fn is_newer(latest: &str, current: &str) -> bool {
-    let parse = |v: &str| -> Vec<u64> { v.split('.').map(|p| p.parse().unwrap_or(0)).collect() };
+    // Trailing zeros don't count, so 1.0.0 and 1.0 are the same version.
+    let parse = |v: &str| -> Vec<u64> {
+        let mut parts: Vec<u64> = v.split('.').map(|p| p.parse().unwrap_or(0)).collect();
+        while parts.last() == Some(&0) {
+            parts.pop();
+        }
+        parts
+    };
     parse(latest) > parse(current)
 }
 
@@ -249,6 +256,8 @@ mod tests {
         assert!(is_newer("0.10.0", "0.9.9"));
         assert!(is_newer("1.0", "0.9.9"));
         assert!(!is_newer("0.1.0", "0.1.0"));
+        assert!(!is_newer("1.0.0", "1.0"));
+        assert!(!is_newer("1.0", "1.0.0"));
         assert!(!is_newer("0.0.9", "0.1.0"));
     }
 

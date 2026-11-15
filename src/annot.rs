@@ -154,6 +154,12 @@ impl Annot {
         match self.tool {
             Tool::Pen | Tool::Marker | Tool::Step => true,
             Tool::Text => !self.text.trim().is_empty(),
+            // A pixelated strip with no height shows nothing.
+            Tool::Pixelate => {
+                let (a, b) = (self.pts[0], self.pts[1]);
+                let (dx, dy) = ((a[0] - b[0]).abs(), (a[1] - b[1]).abs());
+                (dx > 2.0 || dy > 2.0) && dx >= 1.0 && dy >= 1.0
+            }
             _ => {
                 let (a, b) = (self.pts[0], self.pts[1]);
                 (a[0] - b[0]).abs() > 2.0 || (a[1] - b[1]).abs() > 2.0

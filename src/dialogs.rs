@@ -13,7 +13,9 @@ pub fn save_as(owner: HWND, dir: &Path, name: &str) -> Option<PathBuf> {
     let _ = std::fs::create_dir_all(dir);
     let mut file = [0u16; 1024];
     let initial: Vec<u16> = format!("{name}.png").encode_utf16().collect();
-    file[..initial.len()].copy_from_slice(&initial);
+    // Leave room for the terminating zero.
+    let n = initial.len().min(file.len() - 1);
+    file[..n].copy_from_slice(&initial[..n]);
     let filter: Vec<u16> = "PNG image (*.png)\0*.png\0JPEG image (*.jpg)\0*.jpg;*.jpeg\0\0".encode_utf16().collect();
     let dir_w = wide(&dir.to_string_lossy());
     let ext = wide("png");

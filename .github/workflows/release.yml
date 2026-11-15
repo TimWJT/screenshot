@@ -167,9 +167,9 @@ jobs:
         shell: pwsh
         run: |
           Copy-Item target\release\screenshot.exe "dist\Screenshot_${{ steps.version.outputs.version }}_x64-portable.exe"
-          # The in-app updater refuses an installer that doesn't match its checksum. The portable
-          # exe gets one too, for anyone who wants to check it by hand. Both come after signing,
-          # which changes the files.
+          # SHA-256 checksums for anyone who wants to check a download by hand. (The in-app
+          # updater checks the installer's ECDSA .sig instead, added by tools/sign-release.ps1.)
+          # Both come after signing, which changes the files.
           foreach ($file in Get-ChildItem dist\*.exe) {
             $hash = (Get-FileHash $file.FullName -Algorithm SHA256).Hash.ToLower()
             Set-Content -Path "$($file.FullName).sha256" -Value "$hash  $($file.Name)" -NoNewline -Encoding ascii

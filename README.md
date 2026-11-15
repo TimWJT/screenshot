@@ -2,7 +2,7 @@
 
 A tiny screenshot tool for Windows. Press a key, drag a box, draw on it, paste it anywhere.
 
-One 500 KB exe with no runtime and no installer required. It sits in the tray and does nothing until you press the shortcut. The tray part uses about 2 MB of memory, plus about 50 MB for a capture process kept ready so the editor opens at once.
+One 550 KB exe with no runtime and no installer required. It sits in the tray and does nothing until you press the shortcut. The tray part uses about 2 MB of memory, plus about 50 MB for a capture process kept ready so the editor opens at once.
 
 ## Download
 
@@ -46,6 +46,7 @@ Running `screenshot.exe` also starts a capture, and puts the app in the tray if 
 | **Delay** | Tray menu → *Capture after a delay* gives a 3, 5 or 10 second countdown, for menus and tooltips that close when you press a key. |
 | **Pick a colour** | Hold `C` to bring up the magnifier, then click a pixel to copy its hex code. Scroll while holding `C` to average a bigger square of pixels (3×3 up to 15×15), handy for noisy or anti-aliased spots. A "Copied #RRGGBB" label shows by the cursor, and you can click again to pick more. A quick tap of `C` copies whatever is under the cursor; before selecting, a tap also closes the screenshot. |
 | **Multi-monitor and high DPI** | Captures every monitor at full resolution. Toolbar and drawing sizes follow each monitor's scale. |
+| **What it can't capture** | It copies what's on screen the classic way (GDI), so video players and apps that block screen capture come out black, and on an HDR display bright highlights are toned down to normal (SDR) colours. |
 
 ## Keyboard
 
@@ -84,7 +85,7 @@ Once something is selected:
 | right-click | Start over (if nothing is drawn yet) |
 | `Esc` | Deselect the selected drawing, or close without copying |
 
-While typing text, `Enter` makes a new line, `Ctrl`+`V` pastes, and `Esc` or clicking elsewhere finishes it.
+While typing text, `Enter` makes a new line, `Ctrl`+`V` pastes, and `Ctrl`+`Enter`, `Esc` or clicking elsewhere finishes it.
 
 ## Settings
 
@@ -97,7 +98,7 @@ Right-click the tray icon → **Settings…**
 - **Also save every copied screenshot to this folder**
 - **Copied image size**: copies come out at their real pixel size by default; pick 50% to 200% to paste them smaller or larger. Saved files are always the real size.
 - **Always show the magnifier**: off by default; hold `Shift` to see it.
-- **Tell me when there's a new version**: on by default. Once a day the app checks GitHub for a newer release and shows a notification. Click it (or **Install update** in the tray menu) to download and install it; the app restarts on the new version. The installer is checked against the checksum published with the release, and waits until any capture you're editing is closed. The portable exe opens the download page instead. Right-click the tray icon → **Check for updates** to check now.
+- **Tell me when there's a new version**: on by default. Once a day the app checks GitHub for a newer release and shows a notification. Click it (or **Install update** in the tray menu) to download and install it; the app restarts on the new version. The installer is checked against the signature published with the release (ECDSA P-256, made with a key only the developer holds), and waits until any capture you're editing is closed. The portable exe opens the download page instead. Right-click the tray icon → **Check for updates** to check now.
 
 Settings are stored in `%APPDATA%\Screenshot\settings.ini`.
 
@@ -127,7 +128,7 @@ Needs [Rust](https://rustup.rs) with the MSVC toolchain (Visual Studio Build Too
 cargo build --release
 ```
 
-The exe lands in `target/release/screenshot.exe`, with the C runtime linked in (see `.cargo/config.toml`), so it needs nothing else installed. `cargo test` renders the editor off-screen to `target/scene-*.png`, so the UI can be checked without opening a window.
+The exe lands in `target/release/screenshot.exe`, with the C runtime linked in (see `.cargo/config.toml`), so it needs nothing else installed. `cargo test` (run from the repo root) renders the editor off-screen to `target/scene-*.png`, so the UI can be checked without opening a window.
 
 To build the installer, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and run:
 

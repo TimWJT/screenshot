@@ -21,6 +21,15 @@ use crate::util::{hinstance, x_lparam, y_lparam};
 use crate::{dialogs, settings};
 
 pub const ACCENT: u32 = 0x2f80ed;
+/// Undo steps kept per capture.
+const UNDO_LIMIT: usize = 100;
+
+fn push_limited(undo: &mut Vec<Vec<Annot>>, snapshot: Vec<Annot>) {
+    if undo.len() >= UNDO_LIMIT {
+        undo.remove(0);
+    }
+    undo.push(snapshot);
+}
 const PALETTE: [(u32, &str); 8] = [
     (0xe53935, "Red"),
     (0xfb8c00, "Orange"),
@@ -343,7 +352,10 @@ pub fn open(shot: Shot, full: bool) {
         let to_client = |r: RECT| Rc { l: r.left - ox, t: r.top - oy, r: r.right - ox, b: r.bottom - oy };
         let screen = Rc { l: 0, t: 0, r: shot.img.w as i32, b: shot.img.h as i32 };
         let wins = capture::window_rects().into_iter().filter_map(|r| to_client(r).clip(&screen)).collect();
-        let mons: Vec<(Rc, f32)> = capture::monitors().into_iter().map(|(r, s)| (to_client(r), s)).collect();
+        // Clipped like `wins`: if the monitor layout changed since the grab, a monitor can poke
+        // outside the captured image, and selecting it would index past the pixels.
+        let mons: Vec<(Rc, f32)> =
+            capture::monitors().into_iter().filter_map(|(r, s)| Some((to_client(r).clip(&screen)?, s))).collect();
 
         let mut cur = POINT::default();
         let _ = GetCursorPos(&mut cur);
@@ -565,7 +577,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if msg == WM_SYSKEYDOWN && vk == VK_F4 {
                 Act::Close
             } else {
-                with(|o| o.on_key(vk))
+                // Bit 30: the key was already down, i.e. this is auto-repeat.
+                let repeat = lp.0 & (1 << 30) != 0;
+                with(|o| o.on_key(vk, repeat))
             }
         }
         WM_KEYUP if wp.0 as u16 == VK_SHIFT.0 => {
@@ -872,8 +886,14 @@ impl Overlay {
     // ---- history -------------------------------------------------------------------------
 
     fn save_undo(&mut self) {
-        self.undo.push(self.annots.clone());
+        self.push_undo(self.annots.clone());
         self.redo.clear();
+    }
+
+    /// Adds an undo step, dropping the oldest past `UNDO_LIMIT` so a long session can't
+    /// keep every snapshot of every drawing.
+    fn push_undo(&mut self, snapshot: Vec<Annot>) {
+        push_limited(&mut self.undo, snapshot);
     }
 
     /// For a new region: undo or redo would bring back drawings made for the old one.
@@ -893,7 +913,8 @@ impl Overlay {
     fn redo(&mut self) {
         self.commit_text();
         if let Some(next) = self.redo.pop() {
-            self.undo.push(std::mem::replace(&mut self.annots, next));
+            let prev = std::mem::replace(&mut self.annots, next);
+            self.push_undo(prev);
             self.selected = None;
         }
     }
@@ -931,7 +952,7 @@ impl Overlay {
                     if a.text != orig.text || a.color != orig.color || a.size != orig.size {
                         let mut before = self.annots.clone();
                         before.insert(i, orig);
-                        self.undo.push(before);
+                        self.push_undo(before);
                         self.redo.clear();
                     }
                     if a.meaningful() {
@@ -1169,7 +1190,7 @@ impl Overlay {
                     let i = *idx;
                     if !*moved {
                         *moved = true;
-                        self.undo.push(self.annots.clone());
+                        push_limited(&mut self.undo, self.annots.clone());
                         self.drag_redo = std::mem::take(&mut self.redo);
                     }
                     *lx = x as f32;
@@ -1292,7 +1313,7 @@ impl Overlay {
         self.redraw();
     }
 
-    fn on_key(&mut self, vk: VIRTUAL_KEY) -> Act {
+    fn on_key(&mut self, vk: VIRTUAL_KEY, repeat: bool) -> Act {
         let ctrl = key_down(VK_CONTROL);
         let shift = key_down(VK_SHIFT);
 
@@ -1397,7 +1418,10 @@ impl Overlay {
                     _ => (0, n),
                 };
                 if let Some(i) = self.selected {
-                    self.save_undo();
+                    // Holding an arrow key is one move, so one undo step.
+                    if !repeat {
+                        self.save_undo();
+                    }
                     self.annots[i].translate(dx as f32, dy as f32);
                 } else {
                     let s = self.screen();
@@ -2041,9 +2065,9 @@ mod tests {
         let mut o = editor(blank(2400, 1500));
         o.annots = vec![rect(500.0, 300.0)];
         o.selected = Some(0);
-        assert!(matches!(o.on_key(VK_ESCAPE), Act::None));
+        assert!(matches!(o.on_key(VK_ESCAPE, false), Act::None));
         assert_eq!(o.selected, None);
-        assert!(matches!(o.on_key(VK_ESCAPE), Act::Close));
+        assert!(matches!(o.on_key(VK_ESCAPE, false), Act::Close));
     }
 
     #[test]
@@ -2056,9 +2080,9 @@ mod tests {
         o.on_move(600, 400);
         assert_eq!(o.annots[0].pts[0], [580.0, 380.0]);
         // Keys mid-drag are ignored, so they can't push undo steps Esc would then undo instead.
-        assert!(matches!(o.on_key(VK_RIGHT), Act::None));
-        assert!(matches!(o.on_key(VK_F), Act::None));
-        o.on_key(VK_ESCAPE);
+        assert!(matches!(o.on_key(VK_RIGHT, false), Act::None));
+        assert!(matches!(o.on_key(VK_F, false), Act::None));
+        o.on_key(VK_ESCAPE, false);
         assert_eq!(o.annots[0].pts[0], [500.0, 300.0]);
         assert_eq!((o.undo.len(), o.redo.len()), (0, 2), "the redo steps are still there");
     }
@@ -2090,22 +2114,22 @@ mod tests {
     #[test]
     fn tapping_c_copies_the_pixel_under_the_cursor() {
         let mut o = editor(stripes());
-        assert!(matches!(o.on_key(VK_C), Act::None), "nothing until C comes up");
+        assert!(matches!(o.on_key(VK_C, false), Act::None), "nothing until C comes up");
         assert!(o.pick, "holding C shows the magnifier");
-        o.on_key(VK_C); // a key repeat
+        o.on_key(VK_C, true); // a key repeat
         assert!(matches!(o.end_pick(), Act::CopyColor(0x00ff00, false)), "the editor stays open after selecting");
         assert!(!o.pick);
         assert!(matches!(o.end_pick(), Act::None), "a stray key-up copies nothing");
 
         o.region = None;
-        o.on_key(VK_C);
+        o.on_key(VK_C, false);
         assert!(matches!(o.end_pick(), Act::CopyColor(0x00ff00, true)), "before selecting, a tap also closes");
     }
 
     #[test]
     fn hold_c_scroll_and_click_copies_an_average() {
         let mut o = editor(stripes());
-        o.on_key(VK_C);
+        o.on_key(VK_C, false);
         o.on_wheel(120);
         assert_eq!(o.sample, 3);
         assert_eq!(o.size, 6.0, "scrolling with C held leaves the pen size alone");
@@ -2117,7 +2141,7 @@ mod tests {
         assert!(o.annots.is_empty());
         assert!(matches!(o.end_pick(), Act::None), "letting go after clicking copies nothing more");
 
-        o.on_key(VK_C);
+        o.on_key(VK_C, false);
         for _ in 0..20 {
             o.on_wheel(120);
         }
