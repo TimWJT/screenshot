@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{HINSTANCE, LPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, LPARAM};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -37,6 +37,11 @@ pub fn x_lparam(lp: LPARAM) -> i32 {
 
 pub fn y_lparam(lp: LPARAM) -> i32 {
     ((lp.0 >> 16) & 0xffff) as u16 as i16 as i32
+}
+
+/// Convert 0xRRGGBB to Win32 COLORREF (0x00BBGGRR), or vice versa.
+pub fn colorref(rgb: u32) -> COLORREF {
+    COLORREF(((rgb & 0xff) << 16) | (rgb & 0xff00) | ((rgb >> 16) & 0xff))
 }
 
 /// "Screenshot 2026-10-12 113045", the same shape Windows uses.

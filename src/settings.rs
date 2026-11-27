@@ -310,7 +310,9 @@ const HOTKEYF_ALT: u32 = 0x4;
 struct SettingsWindow {
     hwnd: HWND,
     font: HFONT,
-    dpi: u32,
+    /// Child handles with their base 96-DPI (x, y, w, h), so WM_DPICHANGED rescales cleanly
+    /// without rounding drift or collapsing the combobox dropdown height.
+    controls: Vec<(HWND, i32, i32, i32, i32)>,
 }
 
 pub fn window() -> Option<HWND> {
@@ -372,9 +374,10 @@ unsafe fn build(hwnd: HWND, style: WINDOW_STYLE) {
     let _ = SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS.0, ncm.cbSize, Some(&mut ncm as *mut _ as *mut _), 0, dpi);
     let font = CreateFontIndirectW(&ncm.lfMessageFont);
 
-    let child = |class: PCWSTR, text: &str, style: u32, id: i32, x: i32, y: i32, w: i32, h: i32| -> HWND {
+    let mut controls = Vec::new();
+    let mut child = |class: PCWSTR, text: &str, style: u32, id: i32, x: i32, y: i32, w: i32, h: i32| -> HWND {
         let t = wide(text);
-        let h = CreateWindowExW(
+        let h_ctrl = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             class,
             pcwstr(&t),
@@ -389,8 +392,9 @@ unsafe fn build(hwnd: HWND, style: WINDOW_STYLE) {
             None,
         )
         .unwrap_or_default();
-        SendMessageW(h, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
-        h
+        SendMessageW(h_ctrl, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+        controls.push((h_ctrl, x, y, w, h));
+        h_ctrl
     };
 
     let cfg = get();
@@ -460,7 +464,7 @@ unsafe fn build(hwnd: HWND, style: WINDOW_STYLE) {
     let y = work.top + (work.bottom - work.top - h) / 2;
     let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER);
 
-    WINDOW.with(|wnd| *wnd.borrow_mut() = Some(SettingsWindow { hwnd, font, dpi }));
+    WINDOW.with(|wnd| *wnd.borrow_mut() = Some(SettingsWindow { hwnd, font, controls }));
     let _ = SetFocus(Some(hk));
 }
 
@@ -515,9 +519,9 @@ unsafe fn apply(hwnd: HWND) -> bool {
         let _ = SetFocus(Some(item(hwnd, ID_DIR)));
         return false;
     }
-    // Make a new folder now, so a name Windows won't take (C:\Shots|2026, a missing drive) is
-    // caught here instead of failing on every capture.
-    if dir != old.save_dir && !dir.is_empty() {
+    // Make sure the folder exists and is usable (catches invalid names or missing drives even
+    // if the path came from an edited settings.ini).
+    if !dir.is_empty() {
         if let Err(e) = std::fs::create_dir_all(&dir) {
             crate::error_box(hwnd, &format!("Can't use {dir} as the save folder.\n\n{e}"));
             let _ = SetFocus(Some(item(hwnd, ID_DIR)));
@@ -626,22 +630,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let mut ncm = NONCLIENTMETRICSW { cbSize: size_of::<NONCLIENTMETRICSW>() as u32, ..Default::default() };
                 let _ = SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS.0, ncm.cbSize, Some(&mut ncm as *mut _ as *mut _), 0, new);
                 let font = CreateFontIndirectW(&ncm.lfMessageFont);
-                let scale = |v: i32| v * new as i32 / w.dpi.max(1) as i32;
-                let mut child = GetWindow(hwnd, GW_CHILD).ok();
-                while let Some(c) = child {
-                    let mut cr = RECT::default();
-                    let _ = GetWindowRect(c, &mut cr);
-                    let mut pts = [POINT { x: cr.left, y: cr.top }, POINT { x: cr.right, y: cr.bottom }];
-                    MapWindowPoints(None, Some(hwnd), &mut pts);
-                    let (x, y) = (scale(pts[0].x), scale(pts[0].y));
-                    let (cw, ch) = (scale(pts[1].x - pts[0].x), scale(pts[1].y - pts[0].y));
-                    let _ = SetWindowPos(c, None, x, y, cw, ch, SWP_NOZORDER | SWP_NOACTIVATE);
+                let px = |v: i32| v * new.max(96) as i32 / 96;
+                for &(c, x, y, cw, ch) in &w.controls {
+                    let _ = SetWindowPos(c, None, px(x), px(y), px(cw), px(ch), SWP_NOZORDER | SWP_NOACTIVATE);
                     SendMessageW(c, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
-                    child = GetWindow(c, GW_HWNDNEXT).ok();
                 }
                 let _ = DeleteObject(w.font.into());
                 w.font = font;
-                w.dpi = new;
             });
             let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
             LRESULT(0)

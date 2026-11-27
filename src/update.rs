@@ -37,8 +37,8 @@ impl Release {
 pub enum Done {
     /// A check finished: the latest release, or why it couldn't be found.
     Checked { manual: bool, result: Result<Release, String> },
-    /// An installer finished downloading to this path, or failed to.
-    Downloaded(Result<std::path::PathBuf, String>),
+    /// An installer finished downloading to this path (with its verified signature), or failed to.
+    Downloaded(Result<(std::path::PathBuf, Vec<u8>), String>),
 }
 
 static DONE: Mutex<Vec<Done>> = Mutex::new(Vec::new());
@@ -75,7 +75,7 @@ pub fn download(hwnd: HWND, msg: u32, rel: Release) {
 }
 
 /// Download `rel`'s installer to the temp folder.
-fn fetch_installer(rel: &Release) -> Result<std::path::PathBuf, String> {
+fn fetch_installer(rel: &Release) -> Result<(std::path::PathBuf, Vec<u8>), String> {
     let r = get(&rel.setup_url(), true)?;
     if r.status != 200 {
         return Err(format!("GitHub has no installer for {} (HTTP {}).", rel.version, r.status));
@@ -92,7 +92,12 @@ fn fetch_installer(rel: &Release) -> Result<std::path::PathBuf, String> {
     }
     let path = std::env::temp_dir().join(format!("Screenshot_{}_x64-setup.exe", rel.version));
     std::fs::write(&path, r.body).map_err(|e| format!("Could not save the installer: {e}"))?;
-    Ok(path)
+    Ok((path, sig.body))
+}
+
+/// Re-verify an installer file on disk against its ECDSA P-256 signature before executing it.
+pub fn verify_file(path: &std::path::Path, sig: &[u8]) -> bool {
+    std::fs::read(path).ok().is_some_and(|data| signed(SIGNING_KEY, &data, sig))
 }
 
 /// Is `sig` (hex) the ECDSA P-256 signature, by `key` (hex X and Y), of `data`'s SHA-256?
@@ -127,9 +132,9 @@ fn from_hex<const N: usize>(s: &str) -> Option<[u8; N]> {
     Some(out)
 }
 
-/// Delete installers that earlier updates downloaded. One can't delete itself while it runs,
-/// so each is cleared away by the next start of the app.
+/// Delete installers that earlier updates downloaded, and any leftover last-copy temp file.
 pub fn clean_up() {
+    let _ = std::fs::remove_file(crate::capture::last_copy_path());
     let Ok(dir) = std::fs::read_dir(std::env::temp_dir()) else { return };
     for entry in dir.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -301,7 +306,8 @@ mod tests {
         println!("installer: {} bytes", setup.body.len());
         // Releases from before signatures were published must be refused, not run unchecked.
         match fetch_installer(&rel) {
-            Ok(path) => {
+            Ok((path, sig)) => {
+                assert!(verify_file(&path, &sig));
                 assert!(std::fs::read(&path).unwrap().starts_with(b"MZ"));
                 let _ = std::fs::remove_file(path);
                 println!("signature matched");

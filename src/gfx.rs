@@ -218,7 +218,7 @@ pub fn render_image(w: u32, h: u32, draw: impl FnOnce(&ID2D1RenderTarget)) -> Op
 /// file first, so a failure never leaves a file it was replacing cut short.
 pub fn save_image(img: &Image, path: &Path) -> Result<()> {
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
+    tmp.push(format!(".{}.tmp", std::process::id()));
     let tmp = std::path::PathBuf::from(tmp);
     let written = encode_image(img, path, &tmp);
     let done = written.and_then(|()| std::fs::rename(&tmp, path).map_err(|e| windows::core::Error::new(windows::core::HRESULT::from_win32(e.raw_os_error().unwrap_or(0) as u32), e.to_string())));

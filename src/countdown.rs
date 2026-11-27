@@ -16,11 +16,11 @@ const TICK: usize = 1;
 thread_local! {
     static LEFT: Cell<u32> = const { Cell::new(0) };
     static FULL: Cell<bool> = const { Cell::new(false) };
-    static HWND_: Cell<isize> = const { Cell::new(0) };
+    static COUNTDOWN_HWND: Cell<isize> = const { Cell::new(0) };
 }
 
 pub fn start(secs: u32, full: bool) {
-    if HWND_.with(|h| h.get()) != 0 {
+    if COUNTDOWN_HWND.with(|h| h.get()) != 0 {
         return;
     }
     unsafe {
@@ -76,7 +76,7 @@ pub fn start(secs: u32, full: bool) {
         if crate::util::can_exclude_from_capture() {
             let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
         }
-        HWND_.with(|h| h.set(hwnd.0 as isize));
+        COUNTDOWN_HWND.with(|h| h.set(hwnd.0 as isize));
         SetTimer(Some(hwnd), TICK, 1000, None);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
@@ -84,7 +84,7 @@ pub fn start(secs: u32, full: bool) {
 
 /// Stop a running countdown without capturing. False if none was running.
 pub fn cancel() -> bool {
-    let h = HWND_.with(|h| h.get());
+    let h = COUNTDOWN_HWND.with(|h| h.get());
     if h == 0 {
         return false;
     }
@@ -95,7 +95,7 @@ pub fn cancel() -> bool {
 unsafe fn finish(hwnd: HWND, capture: bool) {
     let _ = KillTimer(Some(hwnd), TICK);
     let _ = DestroyWindow(hwnd);
-    HWND_.with(|h| h.set(0));
+    COUNTDOWN_HWND.with(|h| h.set(0));
     if capture {
         // Give the compositor a moment to take the bubble off screen.
         crate::capture_after(FULL.with(|f| f.get()), 0, 120);

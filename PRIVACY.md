@@ -5,7 +5,9 @@ information. Everything you capture stays on your PC unless you copy, save or sh
 
 What it keeps on your PC: your settings in `%APPDATA%\Screenshot\settings.ini`, a Windows
 graphics preference that asks for the power-saving GPU (under
-`HKEY_CURRENT_USER\Software\Microsoft\DirectX\UserGpuPreferences`), and, only if you turn on
+`HKEY_CURRENT_USER\Software\Microsoft\DirectX\UserGpuPreferences`), a temporary copy of your
+most recently copied screenshot in `%TEMP%\Screenshot_last_copy.bin` (so clicking the "copied"
+notification can reopen it, removed when Screenshot exits), and, only if you turn on
 "Start with Windows", an entry in the current user's Run key. To catch the Print Screen key it
 watches key presses while running, but it only acts on its own shortcuts and records nothing.
 

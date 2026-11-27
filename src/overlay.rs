@@ -45,10 +45,10 @@ const BAR_BG: u32 = 0x202124;
 const BAR_HOVER: u32 = 0x3c4043;
 const ICON: u32 = 0xe8eaed;
 
-const L: u8 = 1;
-const T: u8 = 2;
-const R_: u8 = 4;
-const B: u8 = 8;
+const EDGE_L: u8 = 1;
+const EDGE_T: u8 = 2;
+const EDGE_R: u8 = 4;
+const EDGE_B: u8 = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Btn {
@@ -84,21 +84,21 @@ impl Btn {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct Rc {
+struct IRect {
     l: i32,
     t: i32,
     r: i32,
     b: i32,
 }
 
-impl Rc {
+impl IRect {
     fn span(ax: i32, ay: i32, bx: i32, by: i32) -> Self {
-        Rc { l: ax.min(bx), t: ay.min(by), r: ax.max(bx), b: ay.max(by) }
+        IRect { l: ax.min(bx), t: ay.min(by), r: ax.max(bx), b: ay.max(by) }
     }
     /// The pixels from (ax, ay) to (bx, by), both included: a drag keeps the pixel it started on
     /// and the one it ended on, whichever way it went.
     fn pixels(ax: i32, ay: i32, bx: i32, by: i32) -> Self {
-        Rc { l: ax.min(bx), t: ay.min(by), r: ax.max(bx) + 1, b: ay.max(by) + 1 }
+        IRect { l: ax.min(bx), t: ay.min(by), r: ax.max(bx) + 1, b: ay.max(by) + 1 }
     }
     fn w(&self) -> i32 {
         self.r - self.l
@@ -109,8 +109,8 @@ impl Rc {
     fn contains(&self, x: i32, y: i32) -> bool {
         x >= self.l && x < self.r && y >= self.t && y < self.b
     }
-    fn clip(&self, o: &Rc) -> Option<Rc> {
-        let c = Rc { l: self.l.max(o.l), t: self.t.max(o.t), r: self.r.min(o.r), b: self.b.min(o.b) };
+    fn clip(&self, o: &IRect) -> Option<IRect> {
+        let c = IRect { l: self.l.max(o.l), t: self.t.max(o.t), r: self.r.min(o.r), b: self.b.min(o.b) };
         (c.w() > 0 && c.h() > 0).then_some(c)
     }
     fn f(&self) -> D2D_RECT_F {
@@ -125,8 +125,8 @@ fn inside(r: &D2D_RECT_F, x: f32, y: f32) -> bool {
 enum Drag {
     None,
     NewRegion { ax: i32, ay: i32 },
-    MoveRegion { ax: i32, ay: i32, orig: Rc },
-    Resize { edges: u8, ax: i32, ay: i32, orig: Rc },
+    MoveRegion { ax: i32, ay: i32, orig: IRect },
+    Resize { edges: u8, ax: i32, ay: i32, orig: IRect },
     Draw,
     MoveAnnot { idx: usize, lx: f32, ly: f32, moved: bool },
     Button(Btn),
@@ -143,7 +143,7 @@ enum Act {
     SaveAs,
     Pin,
     Close,
-    PickColor,
+    ColorDialog,
     /// Copy a colour's hex code; close too when it's true (a tap of C before a region is picked).
     CopyColor(u32, bool),
 }
@@ -272,10 +272,10 @@ struct Overlay {
     /// The screenshot, uploaded to `rt`.
     tiles: gfx::Tiles,
     shot: Shot,
-    wins: Vec<Rc>,
-    mons: Vec<(Rc, f32)>,
-    region: Option<Rc>,
-    hover: Option<Rc>,
+    wins: Vec<IRect>,
+    mons: Vec<(IRect, f32)>,
+    region: Option<IRect>,
+    hover: Option<IRect>,
     mx: i32,
     my: i32,
     drag: Drag,
@@ -330,7 +330,9 @@ fn with<R: Default>(f: impl FnOnce(&mut Overlay) -> R) -> R {
     })
 }
 
-pub fn open(shot: Shot, full: bool) {
+/// `select`, in the screenshot's coordinates (left, top, right, bottom), starts with that area
+/// selected, as when an earlier screenshot is opened again for editing.
+pub fn open(shot: Shot, full: bool, select: Option<(i32, i32, i32, i32)>) {
     if is_open() {
         return;
     }
@@ -349,12 +351,12 @@ pub fn open(shot: Shot, full: bool) {
         });
 
         let (ox, oy) = (shot.x, shot.y);
-        let to_client = |r: RECT| Rc { l: r.left - ox, t: r.top - oy, r: r.right - ox, b: r.bottom - oy };
-        let screen = Rc { l: 0, t: 0, r: shot.img.w as i32, b: shot.img.h as i32 };
+        let to_client = |r: RECT| IRect { l: r.left - ox, t: r.top - oy, r: r.right - ox, b: r.bottom - oy };
+        let screen = IRect { l: 0, t: 0, r: shot.img.w as i32, b: shot.img.h as i32 };
         let wins = capture::window_rects().into_iter().filter_map(|r| to_client(r).clip(&screen)).collect();
         // Clipped like `wins`: if the monitor layout changed since the grab, a monitor can poke
         // outside the captured image, and selecting it would index past the pixels.
-        let mons: Vec<(Rc, f32)> =
+        let mons: Vec<(IRect, f32)> =
             capture::monitors().into_iter().filter_map(|(r, s)| Some((to_client(r).clip(&screen)?, s))).collect();
 
         let mut cur = POINT::default();
@@ -412,7 +414,9 @@ pub fn open(shot: Shot, full: bool) {
             sample: 1,
             toast: None,
         };
-        if full {
+        if let Some((l, t, r, b)) = select {
+            o.region = IRect { l, t, r, b }.clip(&o.screen());
+        } else if full {
             o.region = Some(o.monitor_at(mx, my).0);
         } else {
             o.update_hover();
@@ -478,6 +482,8 @@ fn run(act: Act) {
             close();
             // After closing, so a "could not save" message isn't hidden behind the editor.
             let saved = crate::autosave(&img);
+            // Kept for the notification, which opens it again for editing when clicked.
+            let _ = img.write_raw(&capture::last_copy_path());
             crate::notify_copied(saved.as_deref());
         }
         Act::Save => {
@@ -509,7 +515,7 @@ fn run(act: Act) {
             close();
             crate::pin_image(img, x, y);
         }
-        Act::PickColor => {
+        Act::ColorDialog => {
             let Some((hwnd, color)) = with(|o| Some((o.hwnd, o.color))) else { return };
             let mut custom = settings::get().custom_colors;
             let picked = dialogs::choose_color(hwnd, color, &mut custom);
@@ -650,8 +656,8 @@ impl Overlay {
         }
     }
 
-    fn screen(&self) -> Rc {
-        Rc { l: 0, t: 0, r: self.shot.img.w as i32, b: self.shot.img.h as i32 }
+    fn screen(&self) -> IRect {
+        IRect { l: 0, t: 0, r: self.shot.img.w as i32, b: self.shot.img.h as i32 }
     }
 
     // ---- colour picking ------------------------------------------------------------------
@@ -682,10 +688,12 @@ impl Overlay {
         Act::CopyColor(self.sampled(self.mx, self.my), self.region.is_none())
     }
 
-    /// Scrolling with C held: a bigger or smaller square to average.
+    /// Scrolling while picking a colour: a bigger or smaller square to average.
     fn change_sample(&mut self, steps: i32) {
         self.sample = (self.sample + steps * 2).clamp(1, SAMPLE_MAX);
-        self.pick_used = true;
+        if self.pick {
+            self.pick_used = true;
+        }
         self.redraw();
     }
 
@@ -697,11 +705,11 @@ impl Overlay {
         self.redraw();
     }
 
-    fn monitor_at(&self, x: i32, y: i32) -> (Rc, f32) {
+    fn monitor_at(&self, x: i32, y: i32) -> (IRect, f32) {
         if let Some(m) = self.mons.iter().find(|m| m.0.contains(x, y)) {
             return *m;
         }
-        let dist = |r: &Rc| {
+        let dist = |r: &IRect| {
             let dx = (r.l - x).max(0).max(x - r.r);
             let dy = (r.t - y).max(0).max(y - r.b);
             dx as i64 * dx as i64 + dy as i64 * dy as i64
@@ -715,7 +723,7 @@ impl Overlay {
         let Some(mon) = mon.clip(&self.screen()) else { return };
         let (ox, oy) = (self.shot.x, self.shot.y);
         let work = capture::work_area(RECT { left: mon.l + ox, top: mon.t + oy, right: mon.r + ox, bottom: mon.b + oy })
-            .and_then(|w| Rc { l: w.left - ox, t: w.top - oy, r: w.right - ox, b: w.bottom - oy }.clip(&mon))
+            .and_then(|w| IRect { l: w.left - ox, t: w.top - oy, r: w.right - ox, b: w.bottom - oy }.clip(&mon))
             .unwrap_or(mon);
         self.region = Some(if self.region == Some(work) { mon } else { work });
     }
@@ -731,9 +739,9 @@ impl Overlay {
     }
 
     /// Region as shown right now, including one being dragged out.
-    fn live_region(&self) -> Option<Rc> {
+    fn live_region(&self) -> Option<IRect> {
         if let Drag::NewRegion { ax, ay } = self.drag {
-            return Some(Rc::pixels(ax, ay, self.mx, self.my).clip(&self.screen()).unwrap_or(Rc { l: ax, t: ay, r: ax, b: ay }));
+            return Some(IRect::pixels(ax, ay, self.mx, self.my).clip(&self.screen()).unwrap_or(IRect { l: ax, t: ay, r: ax, b: ay }));
         }
         self.region
     }
@@ -764,7 +772,7 @@ impl Overlay {
         main.extend([Item::Btn(Btn::Pin), Item::Btn(Btn::Save), Item::Btn(Btn::Copy), Item::Btn(Btn::Close)]);
 
         let mut rows = vec![main];
-        if self.tool != Tool::Select {
+        if !matches!(self.tool, Tool::Select | Tool::Dropper) {
             let mut props: Vec<Item> = (0..SIZES.len()).map(|i| Item::Btn(Btn::Size(i))).collect();
             if self.tool.fillable() {
                 props.extend([Item::Sep, Item::Btn(Btn::Fill)]);
@@ -847,7 +855,7 @@ impl Overlay {
                 self.color = PALETTE[i].0;
                 self.recolor_selected();
             }
-            Btn::Custom => return Act::PickColor,
+            Btn::Custom => return Act::ColorDialog,
         }
         self.redraw();
         Act::None
@@ -996,28 +1004,28 @@ impl Overlay {
         let in_x = x >= r.l - tol && x <= r.r + tol;
         let mut e = 0;
         if in_y && near(x, r.l) {
-            e |= L;
+            e |= EDGE_L;
         }
         if in_y && near(x, r.r) {
-            e |= R_;
+            e |= EDGE_R;
         }
         if in_x && near(y, r.t) {
-            e |= T;
+            e |= EDGE_T;
         }
         if in_x && near(y, r.b) {
-            e |= B;
+            e |= EDGE_B;
         }
-        if e & L != 0 && e & R_ != 0 {
-            e &= !L;
+        if e & EDGE_L != 0 && e & EDGE_R != 0 {
+            e &= !EDGE_L;
         }
-        if e & T != 0 && e & B != 0 {
-            e &= !T;
+        if e & EDGE_T != 0 && e & EDGE_B != 0 {
+            e &= !EDGE_T;
         }
         if self.tool != Tool::Select {
             // Drawing tools only resize from the handles, so strokes can start near the edge.
             let (cx, cy) = ((r.l + r.r) / 2, (r.t + r.b) / 2);
-            let on_handle = (e & (L | R_) != 0 && (near(y, r.t) || near(y, r.b) || near(y, cy)))
-                || (e & (T | B) != 0 && (near(x, r.l) || near(x, r.r) || near(x, cx)));
+            let on_handle = (e & (EDGE_L | EDGE_R) != 0 && (near(y, r.t) || near(y, r.b) || near(y, cy)))
+                || (e & (EDGE_T | EDGE_B) != 0 && (near(x, r.l) || near(x, r.r) || near(x, cx)));
             if !on_handle {
                 e = 0;
             }
@@ -1097,15 +1105,13 @@ impl Overlay {
                     self.selected = None;
                 }
             }
+            Tool::Dropper => {
+                let rgb = self.sampled(x, y);
+                self.color = rgb;
+                return Act::CopyColor(rgb, false);
+            }
             _ if !r.contains(x, y) => {}
             Tool::Text => self.start_text(x, y),
-            Tool::Step => {
-                let n = self.annots.iter().filter(|a| a.tool == Tool::Step).filter_map(|a| a.text.parse::<u32>().ok()).max().unwrap_or(0) + 1;
-                let mut a = Annot::new(Tool::Step, self.color, self.size, false, self.scale(), [x as f32, y as f32]);
-                a.text = n.to_string();
-                self.save_undo();
-                self.annots.push(a);
-            }
             t => {
                 self.selected = None;
                 self.current = Some(Annot::new(t, self.color, self.size, self.fill, self.scale(), [x as f32, y as f32]));
@@ -1129,7 +1135,7 @@ impl Overlay {
                 let hot = self.bar_hit(x, y).1;
                 // Nothing else on screen follows the mouse, and repainting every monitor on
                 // every move is slow on a desktop too big for the GPU.
-                let magnifier = (self.region.is_none() && self.magnifier) || shift || self.pick;
+                let magnifier = (self.region.is_none() && self.magnifier) || shift || self.pick || self.tool == Tool::Dropper;
                 if hot == self.hot && !magnifier {
                     return;
                 }
@@ -1139,24 +1145,24 @@ impl Overlay {
             Drag::MoveRegion { ax, ay, orig } => {
                 let dx = (x - *ax).clamp(-orig.l, screen.r - orig.r);
                 let dy = (y - *ay).clamp(-orig.t, screen.b - orig.b);
-                self.region = Some(Rc { l: orig.l + dx, t: orig.t + dy, r: orig.r + dx, b: orig.b + dy });
+                self.region = Some(IRect { l: orig.l + dx, t: orig.t + dy, r: orig.r + dx, b: orig.b + dy });
             }
             Drag::Resize { edges, ax, ay, orig } => {
                 let (dx, dy) = (x - *ax, y - *ay);
                 let mut n = *orig;
-                if *edges & L != 0 {
+                if *edges & EDGE_L != 0 {
                     n.l += dx;
                 }
-                if *edges & R_ != 0 {
+                if *edges & EDGE_R != 0 {
                     n.r += dx;
                 }
-                if *edges & T != 0 {
+                if *edges & EDGE_T != 0 {
                     n.t += dy;
                 }
-                if *edges & B != 0 {
+                if *edges & EDGE_B != 0 {
                     n.b += dy;
                 }
-                let n = Rc::span(n.l, n.t, n.r, n.b);
+                let n = IRect::span(n.l, n.t, n.r, n.b);
                 if let Some(c) = n.clip(&screen) {
                     self.region = Some(c);
                 }
@@ -1165,7 +1171,7 @@ impl Overlay {
                 if let Some(a) = self.current.as_mut() {
                     let p = [x as f32, y as f32];
                     match a.tool {
-                        Tool::Pen | Tool::Marker => {
+                        Tool::Pen | Tool::Highlighter => {
                             let last = *a.pts.last().unwrap();
                             if shift {
                                 // Shift draws a straight stroke from where it began.
@@ -1224,7 +1230,7 @@ impl Overlay {
                     self.update_hover();
                     self.hover
                 } else {
-                    Rc::pixels(ax, ay, x, y).clip(&self.screen())
+                    IRect::pixels(ax, ay, x, y).clip(&self.screen())
                 };
                 if self.region.is_some_and(|r| r.w() < 2 || r.h() < 2) {
                     self.region = None;
@@ -1294,7 +1300,8 @@ impl Overlay {
     }
 
     fn on_wheel(&mut self, delta: i16) {
-        if !self.pick && (self.region.is_none() || self.tool == Tool::Select) {
+        let dropper = self.pick || self.tool == Tool::Dropper;
+        if !dropper && (self.region.is_none() || self.tool == Tool::Select) {
             return;
         }
         // One step per full notch (120), however finely the device reports it.
@@ -1304,7 +1311,7 @@ impl Overlay {
             return;
         }
         self.wheel -= steps * WHEEL_DELTA as i32;
-        if self.pick {
+        if dropper {
             self.change_sample(steps);
             return;
         }
@@ -1427,7 +1434,7 @@ impl Overlay {
                     let s = self.screen();
                     let dx = dx.clamp(-r.l, s.r - r.r);
                     let dy = dy.clamp(-r.t, s.b - r.b);
-                    self.region = Some(Rc { l: r.l + dx, t: r.t + dy, r: r.r + dx, b: r.b + dy });
+                    self.region = Some(IRect { l: r.l + dx, t: r.t + dy, r: r.r + dx, b: r.b + dy });
                 }
             }
             _ => match Tool::from_key(vk.0) {
@@ -1447,9 +1454,9 @@ impl Overlay {
             return IDC_ARROW;
         }
         let edge_cursor = |e: u8| match e {
-            e if e == L | T || e == R_ | B => IDC_SIZENWSE,
-            e if e == R_ | T || e == L | B => IDC_SIZENESW,
-            L | R_ => IDC_SIZEWE,
+            e if e == EDGE_L | EDGE_T || e == EDGE_R | EDGE_B => IDC_SIZENWSE,
+            e if e == EDGE_R | EDGE_T || e == EDGE_L | EDGE_B => IDC_SIZENESW,
+            EDGE_L | EDGE_R => IDC_SIZEWE,
             _ => IDC_SIZENS,
         };
         match &self.drag {
@@ -1468,6 +1475,7 @@ impl Overlay {
         match self.tool {
             Tool::Select if self.annot_at(self.mx, self.my).is_some() || within => IDC_SIZEALL,
             Tool::Select => IDC_ARROW,
+            Tool::Dropper => IDC_CROSS,
             _ if !within => IDC_ARROW,
             Tool::Text => IDC_IBEAM,
             _ => IDC_CROSS,
@@ -1489,7 +1497,7 @@ impl Overlay {
             gfx::draw_tiles(rt, &gfx::tiles_of(rt, img, r.l as u32, r.t as u32, r.w() as u32, r.h() as u32));
             rt.SetTransform(&Matrix3x2::translation(-r.l as f32, -r.t as f32));
             for a in annots {
-                a.draw(rt, img);
+                a.draw(rt);
             }
         })
     }
@@ -1569,7 +1577,7 @@ impl Overlay {
                     blt(g.dim.0, r.r, r.t, w, r.b);
                     blt(g.plain.0, r.l, r.t, r.r, r.b);
                     let bw = (1.5 * self.scale()).round().max(1.0) as i32;
-                    let accent = CreateSolidBrush(COLORREF(gfx_bgr(ACCENT)));
+                    let accent = CreateSolidBrush(crate::util::colorref(ACCENT));
                     for (l, t, rr, b) in [
                         (r.l - bw, r.t - bw, r.r + bw, r.t),
                         (r.l - bw, r.b, r.r + bw, r.b + bw),
@@ -1589,9 +1597,9 @@ impl Overlay {
     unsafe fn paint_scene(&self, rt: &ID2D1RenderTarget) {
         let s = self.scale();
         let (w, h) = (self.shot.img.w as f32, self.shot.img.h as f32);
-        let dim = brush(rt, 0x000000, 0.45);
-        let accent = brush(rt, ACCENT, 1.0);
-        let white = brush(rt, 0xffffff, 1.0);
+        // Reuse a single solid brush across the frame via SetColor instead of allocating ~40 COM brushes per WM_PAINT.
+        let br = brush(rt, 0x000000, 0.45);
+        let set = |rgb: u32, a: f32| br.SetColor(&gfx::col(rgb, a));
 
         // Until something is selected the whole screen dims evenly. Lighting up the window
         // under the mouse made the taskbar and the rest of the screen look highlighted apart.
@@ -1599,30 +1607,31 @@ impl Overlay {
         match lit {
             Some(r) => {
                 let (l, t, rr, b) = (r.l as f32, r.t as f32, r.r as f32, r.b as f32);
-                rt.FillRectangle(&rf(0.0, 0.0, w, t), &dim);
-                rt.FillRectangle(&rf(0.0, b, w, h), &dim);
-                rt.FillRectangle(&rf(0.0, t, l, b), &dim);
-                rt.FillRectangle(&rf(rr, t, w, b), &dim);
+                rt.FillRectangle(&rf(0.0, 0.0, w, t), &br);
+                rt.FillRectangle(&rf(0.0, b, w, h), &br);
+                rt.FillRectangle(&rf(0.0, t, l, b), &br);
+                rt.FillRectangle(&rf(rr, t, w, b), &br);
             }
-            None => rt.FillRectangle(&rf(0.0, 0.0, w, h), &dim),
+            None => rt.FillRectangle(&rf(0.0, 0.0, w, h), &br),
         }
 
         if let Some(r) = lit {
             rt.PushAxisAlignedClip(&r.f(), D2D1_ANTIALIAS_MODE_ALIASED);
             for a in &self.annots {
-                a.draw(rt, &self.shot.img);
+                a.draw(rt);
             }
             if let Some(a) = &self.current {
-                a.draw(rt, &self.shot.img);
+                a.draw(rt);
             }
             rt.PopAxisAlignedClip();
 
             let bw = (1.5 * s).max(1.0);
             let f = r.f();
-            rt.DrawRectangle(&rf(f.left - bw / 2.0, f.top - bw / 2.0, f.right + bw / 2.0, f.bottom + bw / 2.0), &accent, bw, None);
+            set(ACCENT, 1.0);
+            rt.DrawRectangle(&rf(f.left - bw / 2.0, f.top - bw / 2.0, f.right + bw / 2.0, f.bottom + bw / 2.0), &br, bw, None);
 
             if self.region.is_some() || matches!(self.drag, Drag::NewRegion { .. }) {
-                self.size_label(rt, r, s);
+                self.size_label(rt, &br, r, s);
             }
             if self.editing() {
                 let hs = (7.0 * s).round();
@@ -1638,40 +1647,44 @@ impl Overlay {
                     (f.right, f.bottom),
                 ] {
                     let hr = rf(x - hs / 2.0, y - hs / 2.0, x + hs / 2.0, y + hs / 2.0);
-                    rt.FillRectangle(&hr, &white);
-                    rt.DrawRectangle(&hr, &accent, 1.0 * s, None);
+                    set(0xffffff, 1.0);
+                    rt.FillRectangle(&hr, &br);
+                    set(ACCENT, 1.0);
+                    rt.DrawRectangle(&hr, &br, 1.0 * s, None);
                 }
             }
         }
 
         if let Some(a) = self.selected.and_then(|i| self.annots.get(i)) {
             let (l, t, r, b) = a.bounds();
-            gfx::with(|g| rt.DrawRectangle(&rf(l - 4.0, t - 4.0, r + 4.0, b + 4.0), &white, 1.0 * s, &g.dash));
+            set(0xffffff, 1.0);
+            gfx::with(|g| rt.DrawRectangle(&rf(l - 4.0, t - 4.0, r + 4.0, b + 4.0), &br, 1.0 * s, &g.dash));
         }
 
         if self.typing {
             if let Some(a) = &self.current {
                 let ([x, y], ch) = a.caret();
-                let c = brush(rt, a.color, 1.0);
-                rt.DrawLine(v2(x + 1.0, y), v2(x + 1.0, y + ch), &c, (1.5 * s).max(1.0), None);
+                set(a.color, 1.0);
+                rt.DrawLine(v2(x + 1.0, y), v2(x + 1.0, y + ch), &br, (1.5 * s).max(1.0), None);
             }
         }
 
-        self.paint_bars(rt, s);
+        self.paint_bars(rt, &br, s);
 
         let picking = self.region.is_none() || matches!(self.drag, Drag::NewRegion { .. } | Drag::Resize { .. });
         // Shift also squares shapes, snaps lines and types capitals: no magnifier in the way then.
         let shift = key_down(VK_SHIFT) && !self.typing && !matches!(self.drag, Drag::Draw | Drag::MoveAnnot { .. });
-        if (picking && self.magnifier) || shift || self.pick {
-            self.magnifier(rt, s);
+        let dropper = self.tool == Tool::Dropper && !self.bar_hit(self.mx, self.my).0;
+        if (picking && self.magnifier) || shift || self.pick || dropper {
+            self.magnifier(rt, &br, s);
         }
         if let Some((text, rgb, x, y)) = &self.toast {
-            self.toast(rt, text, *rgb, *x, *y, s);
+            self.toast(rt, &br, text, *rgb, (*x, *y), s);
         }
     }
 
     /// "Copied #RRGGBB" with a swatch, up and to the right of where it was copied.
-    unsafe fn toast(&self, rt: &ID2D1RenderTarget, text: &str, rgb: u32, x: i32, y: i32, s: f32) {
+    unsafe fn toast(&self, rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, text: &str, rgb: u32, (x, y): (i32, i32), s: f32) {
         let (mon, _) = self.monitor_at(x, y);
         let est_w = 170.0 * s;
         let lh = 24.0 * s;
@@ -1683,54 +1696,55 @@ impl Overlay {
         if ly < mon.t as f32 {
             ly = y as f32 + 16.0 * s;
         }
-        self.label_with_swatch(rt, text, rgb, lx, ly, s);
+        self.label_with_swatch(rt, br, text, rgb, (lx, ly), s);
     }
 
     /// A label followed by a square of `rgb`. Its width and height.
-    unsafe fn label_with_swatch(&self, rt: &ID2D1RenderTarget, text: &str, rgb: u32, x: f32, y: f32, s: f32) -> (f32, f32) {
-        let (lw, lh) = self.label(rt, text, x, y, s);
+    unsafe fn label_with_swatch(&self, rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, text: &str, rgb: u32, (x, y): (f32, f32), s: f32) -> (f32, f32) {
+        let (lw, lh) = self.label(rt, br, text, x, y, s);
         let sw = lh - 6.0 * s;
         let sx = x + lw + 4.0 * s;
         let sr = rf(sx, y + 3.0 * s, sx + sw, y + 3.0 * s + sw);
-        rt.FillRectangle(&sr, &brush(rt, rgb, 1.0));
-        rt.DrawRectangle(&sr, &brush(rt, contrast(rgb), 0.6), 1.0, None);
+        br.SetColor(&gfx::col(rgb, 1.0));
+        rt.FillRectangle(&sr, br);
+        br.SetColor(&gfx::col(contrast(rgb), 0.6));
+        rt.DrawRectangle(&sr, br, 1.0, None);
         (lw + 4.0 * s + sw, lh)
     }
 
-    unsafe fn label(&self, rt: &ID2D1RenderTarget, text: &str, x: f32, y: f32, s: f32) -> (f32, f32) {
+    unsafe fn label(&self, rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, text: &str, x: f32, y: f32, s: f32) -> (f32, f32) {
         let layout = gfx::with(|g| g.layout(text, 12.0 * s, false));
         let (tw, th) = gfx::text_size(&layout);
         let (px, py) = (7.0 * s, 3.0 * s);
-        let bg = brush(rt, BAR_BG, 0.92);
+        br.SetColor(&gfx::col(BAR_BG, 0.92));
         let r = rf(x, y, x + tw + px * 2.0, y + th + py * 2.0);
-        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 4.0 * s, radiusY: 4.0 * s }, &bg);
-        rt.DrawTextLayout(v2(x + px, y + py), &layout, &brush(rt, 0xffffff, 1.0), D2D1_DRAW_TEXT_OPTIONS_NONE);
+        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 4.0 * s, radiusY: 4.0 * s }, br);
+        br.SetColor(&gfx::col(0xffffff, 1.0));
+        rt.DrawTextLayout(v2(x + px, y + py), &layout, br, D2D1_DRAW_TEXT_OPTIONS_NONE);
         (r.right - r.left, r.bottom - r.top)
     }
 
-    unsafe fn size_label(&self, rt: &ID2D1RenderTarget, r: Rc, s: f32) {
+    unsafe fn size_label(&self, rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, r: IRect, s: f32) {
         let text = format!("{} × {}", r.w(), r.h());
         let lh = 22.0 * s;
         // Above the selection when it fits on that monitor, otherwise just inside its corner.
         let above = r.t as f32 - lh - 6.0 * s >= self.monitor_at(r.l, r.t).0.t as f32;
         let (x, y) = if above { (r.l as f32, r.t as f32 - lh - 6.0 * s) } else { (r.l as f32 + 6.0 * s, r.t as f32 + 6.0 * s) };
-        self.label(rt, &text, x, y, s);
+        self.label(rt, br, &text, x, y, s);
     }
 
-    unsafe fn paint_bars(&self, rt: &ID2D1RenderTarget, s: f32) {
+    unsafe fn paint_bars(&self, rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, s: f32) {
         let Some(bars) = self.bars() else { return };
-        let bg = brush(rt, BAR_BG, 0.96);
-        let border = brush(rt, 0x5f6368, 0.6);
-        let hover = brush(rt, BAR_HOVER, 1.0);
-        let accent = brush(rt, ACCENT, 1.0);
-        let icon = brush(rt, ICON, 1.0);
         for r in &bars.rects {
             let rr = D2D1_ROUNDED_RECT { rect: *r, radiusX: 7.0 * s, radiusY: 7.0 * s };
-            rt.FillRoundedRectangle(&rr, &bg);
-            rt.DrawRoundedRectangle(&rr, &border, 1.0, None);
+            br.SetColor(&gfx::col(BAR_BG, 0.96));
+            rt.FillRoundedRectangle(&rr, br);
+            br.SetColor(&gfx::col(0x5f6368, 0.6));
+            rt.DrawRoundedRectangle(&rr, br, 1.0, None);
         }
+        br.SetColor(&gfx::col(0x5f6368, 0.6));
         for r in &bars.seps {
-            rt.DrawLine(v2(r.left, r.top), v2(r.left, r.bottom), &border, 1.0, None);
+            rt.DrawLine(v2(r.left, r.top), v2(r.left, r.bottom), br, 1.0, None);
         }
         let pressed = match self.drag {
             Drag::Button(b) => Some(b),
@@ -1746,14 +1760,17 @@ impl Overlay {
             let inner = rf(r.left + 1.0 * s, r.top + 1.0 * s, r.right - 1.0 * s, r.bottom - 1.0 * s);
             let rr = D2D1_ROUNDED_RECT { rect: inner, radiusX: 5.0 * s, radiusY: 5.0 * s };
             if active {
-                rt.FillRoundedRectangle(&rr, &accent);
+                br.SetColor(&gfx::col(ACCENT, 1.0));
+                rt.FillRoundedRectangle(&rr, br);
             } else if self.hot == Some(b) || pressed == Some(b) {
-                rt.FillRoundedRectangle(&rr, &hover);
+                br.SetColor(&gfx::col(BAR_HOVER, 1.0));
+                rt.FillRoundedRectangle(&rr, br);
             }
             let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
             let k = 0.9 * s;
             rt.SetTransform(&affine(k, cx - 10.0 * k, cy - 10.0 * k));
-            self.icon(rt, b, &icon);
+            br.SetColor(&gfx::col(ICON, 1.0));
+            self.icon(rt, b, br);
             rt.SetTransform(&Matrix3x2::identity());
         }
 
@@ -1767,7 +1784,7 @@ impl Overlay {
                 let (mon, _) = self.monitor_at(r.left as i32, r.top as i32);
                 let y = if y + lh > mon.b as f32 { top - 6.0 * s - lh } else { y };
                 let x = r.left.min(mon.r as f32 - 220.0 * s);
-                self.label(rt, &text, x, y, s);
+                self.label(rt, br, &text, x, y, s);
             }
         }
     }
@@ -1811,25 +1828,21 @@ impl Overlay {
                         rt.DrawGeometry(&p, fg, sw, st);
                     }
                 }
-                Btn::Tool(Tool::Marker) => {
-                    let soft = brush(rt, 0xfdd835, 0.75);
-                    rt.DrawLine(v2(4.0, 13.0), v2(16.0, 7.0), &soft, 5.0, st);
+                Btn::Tool(Tool::Highlighter) => {
+                    fg.SetColor(&gfx::col(0xfdd835, 0.75));
+                    rt.DrawLine(v2(4.0, 13.0), v2(16.0, 7.0), fg, 5.0, st);
+                    fg.SetColor(&gfx::col(ICON, 1.0));
                     line(4.0, 17.0, 16.0, 17.0);
                 }
                 Btn::Tool(Tool::Text) => {
                     line(5.0, 4.5, 15.0, 4.5);
                     line(10.0, 4.5, 10.0, 16.0);
                 }
-                Btn::Tool(Tool::Step) => {
-                    rt.DrawEllipse(&D2D1_ELLIPSE { point: v2(10.0, 10.0), radiusX: 7.5, radiusY: 7.5 }, fg, sw, st);
-                    poly(&[(8.3, 7.6), (10.4, 6.2), (10.4, 14.0)], false, false);
-                }
-                Btn::Tool(Tool::Pixelate) => {
-                    for (i, j) in [(0, 0), (2, 0), (1, 1), (0, 2), (2, 2)] {
-                        let (x, y) = (3.5 + i as f32 * 4.5, 3.5 + j as f32 * 4.5);
-                        rt.FillRectangle(&rf(x, y, x + 4.5, y + 4.5), fg);
-                    }
-                    rt.DrawRectangle(&rf(3.5, 3.5, 17.0, 17.0), fg, 1.0, st);
+                Btn::Tool(Tool::Dropper) => {
+                    // Eyedropper pipette angled from top-right bulb to bottom-left tip.
+                    poly(&[(12.5, 4.0), (16.0, 7.5), (13.8, 9.7), (10.3, 6.2)], true, true);
+                    line(9.0, 5.5, 14.5, 11.0);
+                    poly(&[(11.0, 7.5), (12.5, 9.0), (6.5, 15.0), (4.0, 16.0), (5.0, 13.5)], true, false);
                 }
                 Btn::Undo | Btn::Redo => {
                     let m = |x: f32| if b == Btn::Redo { 20.0 - x } else { x };
@@ -1878,11 +1891,14 @@ impl Overlay {
                 Btn::Color(i) => {
                     let c = PALETTE[i].0;
                     let e = D2D1_ELLIPSE { point: v2(10.0, 10.0), radiusX: 6.5, radiusY: 6.5 };
-                    rt.FillEllipse(&e, &brush(rt, c, 1.0));
+                    fg.SetColor(&gfx::col(c, 1.0));
+                    rt.FillEllipse(&e, fg);
                     if c == 0x111111 {
-                        rt.DrawEllipse(&e, &brush(rt, 0x80868b, 1.0), 1.0, None);
+                        fg.SetColor(&gfx::col(0x80868b, 1.0));
+                        rt.DrawEllipse(&e, fg, 1.0, None);
                     }
                     if c == self.color {
+                        fg.SetColor(&gfx::col(ICON, 1.0));
                         let ring = D2D1_ELLIPSE { point: v2(10.0, 10.0), radiusX: 9.0, radiusY: 9.0 };
                         rt.DrawEllipse(&ring, fg, 1.6, None);
                     }
@@ -1891,28 +1907,30 @@ impl Overlay {
                     let custom = !PALETTE.iter().any(|p| p.0 == self.color);
                     let e = D2D1_ELLIPSE { point: v2(10.0, 10.0), radiusX: 6.5, radiusY: 6.5 };
                     if custom {
-                        rt.FillEllipse(&e, &brush(rt, self.color, 1.0));
+                        fg.SetColor(&gfx::col(self.color, 1.0));
+                        rt.FillEllipse(&e, fg);
+                        fg.SetColor(&gfx::col(ICON, 1.0));
                         let ring = D2D1_ELLIPSE { point: v2(10.0, 10.0), radiusX: 9.0, radiusY: 9.0 };
                         rt.DrawEllipse(&ring, fg, 1.6, None);
                     } else {
                         rt.DrawEllipse(&e, fg, 1.2, None);
-                        let plus = brush(rt, ICON, 1.0);
-                        rt.DrawLine(v2(10.0, 6.5), v2(10.0, 13.5), &plus, 1.4, None);
-                        rt.DrawLine(v2(6.5, 10.0), v2(13.5, 10.0), &plus, 1.4, None);
+                        rt.DrawLine(v2(10.0, 6.5), v2(10.0, 13.5), fg, 1.4, None);
+                        rt.DrawLine(v2(6.5, 10.0), v2(13.5, 10.0), fg, 1.4, None);
                     }
                 }
             }
         });
     }
 
-    unsafe fn magnifier(&self, rt: &ID2D1RenderTarget, s: f32) {
+    unsafe fn magnifier(&self, rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, s: f32) {
         let (mx, my) = (self.mx, self.my);
         let cells = 15;
         let cell = (8.0 * s).round();
         let size = cells as f32 * cell;
         let (mon, _) = self.monitor_at(mx, my);
-        // The coordinates label, and the hint under it while C is held.
-        let label_h = if self.pick { 50.0 } else { 24.0 } * s;
+        // The coordinates label, and the hint under it while picking a colour.
+        let picking_color = self.pick || self.tool == Tool::Dropper;
+        let label_h = if picking_color { 50.0 } else { 24.0 } * s;
         let mut x = mx as f32 + 22.0 * s;
         let mut y = my as f32 + 22.0 * s;
         if x + size > mon.r as f32 {
@@ -1922,10 +1940,11 @@ impl Overlay {
             y = my as f32 - 22.0 * s - size - label_h;
         }
         let dest = rf(x, y, x + size, y + size);
-        rt.FillRectangle(&dest, &brush(rt, 0x000000, 1.0));
+        br.SetColor(&gfx::col(0x000000, 1.0));
+        rt.FillRectangle(&dest, br);
 
         let half = cells / 2;
-        let src = Rc { l: mx - half, t: my - half, r: mx - half + cells, b: my - half + cells };
+        let src = IRect { l: mx - half, t: my - half, r: mx - half + cells, b: my - half + cells };
         if let Some(vis) = src.clip(&self.screen()) {
             let d = rf(
                 x + (vis.l - src.l) as f32 * cell,
@@ -1938,35 +1957,39 @@ impl Overlay {
                 rt.DrawBitmap(&bmp, Some(&d), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
             }
         }
-        let cross = brush(rt, ACCENT, 0.35);
+        br.SetColor(&gfx::col(ACCENT, 0.35));
         let c0 = half as f32 * cell;
-        rt.FillRectangle(&rf(x, y + c0, x + size, y + c0 + cell), &cross);
-        rt.FillRectangle(&rf(x + c0, y, x + c0 + cell, y + size), &cross);
-        rt.DrawRectangle(&rf(x + c0, y + c0, x + c0 + cell, y + c0 + cell), &brush(rt, 0xffffff, 1.0), 1.0, None);
+        rt.FillRectangle(&rf(x, y + c0, x + size, y + c0 + cell), br);
+        rt.FillRectangle(&rf(x + c0, y, x + c0 + cell, y + size), br);
+        br.SetColor(&gfx::col(0xffffff, 1.0));
+        rt.DrawRectangle(&rf(x + c0, y + c0, x + c0 + cell, y + c0 + cell), br, 1.0, None);
         if self.sample > 1 {
             // The square a pick averages, outlined dark then light so it shows on any colour.
             let a = (half - self.sample / 2) as f32 * cell;
             let b = a + self.sample as f32 * cell;
             let sq = rf(x + a, y + a, x + b, y + b);
-            rt.DrawRectangle(&sq, &brush(rt, 0x000000, 0.8), 3.0 * s, None);
-            rt.DrawRectangle(&sq, &brush(rt, 0xffffff, 1.0), 1.5 * s, None);
+            br.SetColor(&gfx::col(0x000000, 0.8));
+            rt.DrawRectangle(&sq, br, 3.0 * s, None);
+            br.SetColor(&gfx::col(0xffffff, 1.0));
+            rt.DrawRectangle(&sq, br, 1.5 * s, None);
         }
-        rt.DrawRectangle(&dest, &brush(rt, 0xffffff, 0.9), 1.0, None);
+        br.SetColor(&gfx::col(0xffffff, 0.9));
+        rt.DrawRectangle(&dest, br, 1.0, None);
 
         let rgb = self.sampled(mx, my);
         let avg = if self.sample > 1 { format!("   {0}×{0} average", self.sample) } else { String::new() };
         let text = format!("{}, {}   #{:06X}{avg}", mx + self.shot.x, my + self.shot.y, rgb);
         let ly = y + size + 4.0 * s;
-        let (_, lh) = self.label_with_swatch(rt, &text, rgb, x, ly, s);
-        if self.pick {
-            self.label(rt, "Click to copy · scroll to average more pixels", x, ly + lh + 2.0 * s, s);
+        let (_, lh) = self.label_with_swatch(rt, br, &text, rgb, (x, ly), s);
+        if picking_color {
+            let hint = if self.pick {
+                "Click to copy · scroll to average more pixels"
+            } else {
+                "Click to pick & copy · scroll to average more pixels"
+            };
+            self.label(rt, br, hint, x, ly + lh + 2.0 * s, s);
         }
     }
-}
-
-/// 0xRRGGBB as a GDI COLORREF.
-fn gfx_bgr(rgb: u32) -> u32 {
-    (rgb & 0xff) << 16 | (rgb & 0xff00) | (rgb >> 16) & 0xff
 }
 
 fn snap_angle(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
@@ -2004,7 +2027,7 @@ mod tests {
     /// An editor on `shot` with a region picked and nothing drawn, without a window.
     fn editor(shot: Shot) -> Overlay {
         let (w, h) = (shot.img.w, shot.img.h);
-        let mons = vec![(Rc { l: 0, t: 0, r: w as i32, b: h as i32 }, 1.5)];
+        let mons = vec![(IRect { l: 0, t: 0, r: w as i32, b: h as i32 }, 1.5)];
         Overlay {
             hwnd: HWND::default(),
             rt: None,
@@ -2013,7 +2036,7 @@ mod tests {
             shot,
             wins: vec![],
             mons,
-            region: Some(Rc { l: 400, t: 250, r: 1900, b: 1150 }),
+            region: Some(IRect { l: 400, t: 250, r: 1900, b: 1150 }),
             hover: None,
             mx: 1000,
             my: 700,
@@ -2045,7 +2068,7 @@ mod tests {
     }
 
     fn rect(x: f32, y: f32) -> Annot {
-        Annot { tool: Tool::Rect, color: 0xe53935, size: 6.0, fill: false, scale: 1.0, pts: vec![[x, y], [x + 100.0, y + 80.0]], text: String::new(), pixels: Default::default() }
+        Annot { tool: Tool::Rect, color: 0xe53935, size: 6.0, fill: false, scale: 1.0, pts: vec![[x, y], [x + 100.0, y + 80.0]], text: String::new() }
     }
 
     #[test]
@@ -2161,6 +2184,23 @@ mod tests {
         assert_eq!(img.average(-10, -10, 3), 0);
     }
 
+    #[test]
+    fn dropper_picks_and_copies_color() {
+        let mut o = editor(stripes());
+        o.on_key(VIRTUAL_KEY(b'I' as u16), false);
+        assert_eq!(o.tool, Tool::Dropper);
+        // Clicking samples the pixel, sets active drawing colour, and copies hex.
+        assert!(matches!(o.on_down(1000, 700, false), Act::CopyColor(0x00ff00, false)));
+        assert_eq!(o.color, 0x00ff00);
+        // Scrolling with dropper active changes sample size without changing stroke size.
+        o.on_wheel(120);
+        assert_eq!(o.sample, 3);
+        assert_eq!(o.size, 6.0);
+        // Dropper also works outside the selected region.
+        assert!(matches!(o.on_down(10, 10, false), Act::CopyColor(0x000000, false)));
+        assert_eq!(o.color, 0x000000);
+    }
+
     /// Renders the editor off-screen to target/*.png so the UI can be looked at without
     /// opening a window or touching the mouse.
     #[test]
@@ -2182,17 +2222,14 @@ mod tests {
         }
         let shot = Shot { x: 0, y: 0, img: Image { w, h, px } };
         let mut o = editor(shot);
-        let mk = |t: Tool, c: u32, pts: Vec<[f32; 2]>, text: &str| Annot { tool: t, color: c, size: 6.0, fill: false, scale: 1.5, pts, text: text.into(), pixels: Default::default() };
+        let mk = |t: Tool, c: u32, pts: Vec<[f32; 2]>, text: &str| Annot { tool: t, color: c, size: 6.0, fill: false, scale: 1.5, pts, text: text.into() };
         o.annots = vec![
             mk(Tool::Rect, 0xe53935, vec![[450.0, 300.0], [800.0, 500.0]], ""),
             mk(Tool::Ellipse, 0x43a047, vec![[850.0, 300.0], [1150.0, 500.0]], ""),
             mk(Tool::Arrow, 0x1e88e5, vec![[1200.0, 520.0], [1500.0, 320.0]], ""),
             mk(Tool::Line, 0x8e24aa, vec![[1550.0, 320.0], [1850.0, 500.0]], ""),
             mk(Tool::Pen, 0xfb8c00, (0..60).map(|i| [450.0 + i as f32 * 6.0, 650.0 + (i as f32 / 5.0).sin() * 40.0]).collect(), ""),
-            mk(Tool::Marker, 0xfdd835, vec![[850.0, 650.0], [1150.0, 650.0]], ""),
-            mk(Tool::Step, 0xe53935, vec![[1250.0, 650.0]], "1"),
-            mk(Tool::Step, 0xfdd835, vec![[1330.0, 650.0]], "2"),
-            mk(Tool::Pixelate, 0, vec![[1450.0, 580.0], [1850.0, 760.0]], ""),
+            mk(Tool::Highlighter, 0xfdd835, vec![[850.0, 650.0], [1150.0, 650.0]], ""),
             mk(Tool::Text, 0xffffff, vec![[450.0, 800.0]], "Hello there\nsecond line"),
         ];
         o.selected = Some(2);
@@ -2226,7 +2263,7 @@ mod tests {
         gfx::save_image(&exported, std::path::Path::new("target/scene-export.png")).unwrap();
 
         o.region = None;
-        o.hover = Some(Rc { l: 300, t: 200, r: 1700, b: 1000 });
+        o.hover = Some(IRect { l: 300, t: 200, r: 1700, b: 1000 });
         o.hot = None;
         render(&mut o, "scene-pick");
     }
@@ -2234,8 +2271,8 @@ mod tests {
     /// A drag keeps both the pixel it started on and the one it ended on, either way round.
     #[test]
     fn drag_includes_both_end_pixels() {
-        let down = Rc::pixels(10, 20, 14, 23);
-        let up = Rc::pixels(14, 23, 10, 20);
+        let down = IRect::pixels(10, 20, 14, 23);
+        let up = IRect::pixels(14, 23, 10, 20);
         assert_eq!((down.l, down.t, down.w(), down.h()), (10, 20, 5, 4));
         assert_eq!((up.l, up.t, up.w(), up.h()), (10, 20, 5, 4));
         assert!(down.contains(10, 20) && down.contains(14, 23));
@@ -2255,7 +2292,7 @@ mod tests {
         gfx::save_image(&img, &path).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         assert_eq!(&bytes[1..4], b"PNG");
-        assert!(!dir.join("shot.png.tmp").exists());
+        assert!(!dir.join(format!("shot.png.{}.tmp", std::process::id())).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

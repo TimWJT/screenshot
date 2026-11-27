@@ -1,6 +1,7 @@
 //! Screenshots pinned to the screen as small always-on-top windows.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -9,11 +10,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::capture::Image;
-use crate::util::{hinstance, timestamp_name, wide, x_lparam, y_lparam};
+use crate::util::{colorref, hinstance, timestamp_name, wide, x_lparam, y_lparam};
 use crate::{dialogs, gfx, settings};
 
 struct Pin {
     img: Image,
+    /// Cached GDI DIB section for fast repaints without re-uploading from RAM each frame.
+    gdi: Option<(HDC, HBITMAP, HGDIOBJ)>,
     zoom: f32,
     alpha: u8,
     /// Cursor offset inside the window while dragging.
@@ -22,8 +25,58 @@ struct Pin {
     wheel: i32,
 }
 
+impl Drop for Pin {
+    fn drop(&mut self) {
+        if let Some((dc, bmp, old)) = self.gdi.take() {
+            unsafe {
+                SelectObject(dc, old);
+                let _ = DeleteObject(bmp.into());
+                let _ = DeleteDC(dc);
+            }
+        }
+    }
+}
+
+fn make_pin_gdi(img: &Image) -> Option<(HDC, HBITMAP, HGDIOBJ)> {
+    unsafe {
+        let bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: img.w as i32,
+                biHeight: -(img.h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let bmp = CreateDIBSection(None, &bi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        if bits.is_null() {
+            let _ = DeleteObject(bmp.into());
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(img.px.as_ptr(), bits as *mut u8, img.px.len());
+        let dc = CreateCompatibleDC(None);
+        if dc.is_invalid() {
+            let _ = DeleteObject(bmp.into());
+            return None;
+        }
+        let old = SelectObject(dc, bmp.into());
+        Some((dc, bmp, old))
+    }
+}
+
 thread_local! {
-    static PINS: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
+    static PINS: RefCell<HashMap<isize, Pin>> = RefCell::new(HashMap::new());
+}
+
+fn with_pin<R>(hwnd: HWND, f: impl FnOnce(&mut Pin) -> R) -> Option<R> {
+    PINS.with(|pins| {
+        let mut map = pins.try_borrow_mut().ok()?;
+        map.get_mut(&(hwnd.0 as isize)).map(f)
+    })
 }
 
 pub const CLASS: PCWSTR = w!("TimWJT.Screenshot.Pin");
@@ -81,7 +134,8 @@ pub fn open(img: Image, x: i32, y: i32) {
             RegisterClassExW(&wc);
         });
         let (w, h) = (img.w as i32 + BORDER * 2, img.h as i32 + BORDER * 2);
-        let pin = Box::new(Pin { img, zoom: 1.0, alpha: 255, grab: None, wheel: 0 });
+        let gdi = make_pin_gdi(&img);
+        let pin = Pin { img, gdi, zoom: 1.0, alpha: 255, grab: None, wheel: 0 };
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
             CLASS,
@@ -98,23 +152,18 @@ pub fn open(img: Image, x: i32, y: i32) {
         ) else {
             return;
         };
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(pin) as isize);
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
-        PINS.with(|p| p.borrow_mut().push(hwnd));
+        PINS.with(|p| p.borrow_mut().insert(hwnd.0 as isize, pin));
         let _ = ShowWindow(hwnd, SW_SHOW);
         crate::util::force_foreground(hwnd);
     }
 }
 
-unsafe fn pin<'a>(hwnd: HWND) -> Option<&'a mut Pin> {
-    (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Pin).as_mut()
-}
-
-unsafe fn resize(hwnd: HWND, p: &Pin, anchor: Option<POINT>) {
+unsafe fn resize(hwnd: HWND, img_w: u32, img_h: u32, zoom: f32, anchor: Option<POINT>) {
     let mut r = RECT::default();
     let _ = GetWindowRect(hwnd, &mut r);
-    let w = (p.img.w as f32 * p.zoom).round() as i32 + BORDER * 2;
-    let h = (p.img.h as f32 * p.zoom).round() as i32 + BORDER * 2;
+    let w = (img_w as f32 * zoom).round() as i32 + BORDER * 2;
+    let h = (img_h as f32 * zoom).round() as i32 + BORDER * 2;
     // Keep the point under the cursor still while zooming.
     let (x, y) = match anchor {
         Some(a) => {
@@ -136,21 +185,25 @@ const CMD_CLOSE_ALL: usize = 5;
 const CMD_SAVE_AS: usize = 6;
 
 unsafe fn command(hwnd: HWND, cmd: usize) {
-    let Some(p) = pin(hwnd) else { return };
     match cmd {
         CMD_COPY => {
-            if gfx::copy_image(hwnd, &p.img) {
+            let Some(img) = with_pin(hwnd, |p| p.img.clone()) else { return };
+            if gfx::copy_image(hwnd, &img) {
+                let _ = img.write_raw(&crate::capture::last_copy_path());
                 crate::notify_copied(None);
             } else {
                 crate::error_box(hwnd, "Could not copy to the clipboard. Another app may be using it; try again.");
             }
         }
-        CMD_SAVE => match crate::save_to_folder(&p.img) {
-            Ok(path) => crate::notify_saved(&path),
-            Err(msg) => crate::error_box(hwnd, &msg),
-        },
+        CMD_SAVE => {
+            let Some(img) = with_pin(hwnd, |p| p.img.clone()) else { return };
+            match crate::save_to_folder(&img) {
+                Ok(path) => crate::notify_saved(&path),
+                Err(msg) => crate::error_box(hwnd, &msg),
+            }
+        }
         CMD_SAVE_AS => {
-            let img = p.img.clone();
+            let Some(img) = with_pin(hwnd, |p| p.img.clone()) else { return };
             if let Some(path) = dialogs::save_as(hwnd, &settings::get().save_path(), &timestamp_name()) {
                 match gfx::save_image(&img, &path) {
                     Ok(()) => crate::notify_saved(&path),
@@ -159,8 +212,12 @@ unsafe fn command(hwnd: HWND, cmd: usize) {
             }
         }
         CMD_ZOOM => {
-            p.zoom = 1.0;
-            resize(hwnd, p, None);
+            if let Some((w, h)) = with_pin(hwnd, |p| {
+                p.zoom = 1.0;
+                (p.img.w, p.img.h)
+            }) {
+                resize(hwnd, w, h, 1.0, None);
+            }
         }
         CMD_CLOSE => {
             let _ = DestroyWindow(hwnd);
@@ -176,53 +233,61 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(hwnd, &mut ps);
-            if let Some(p) = pin(hwnd) {
+            with_pin(hwnd, |p| {
                 let mut rc = RECT::default();
                 let _ = GetClientRect(hwnd, &mut rc);
-                let border = CreateSolidBrush(COLORREF(0x00ed802f)); // the overlay's accent, as BGR
+                let border = CreateSolidBrush(colorref(crate::overlay::ACCENT));
                 FillRect(dc, &rc, border);
                 let _ = DeleteObject(border.into());
-                let bi = BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: p.img.w as i32,
-                        biHeight: -(p.img.h as i32),
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        biCompression: BI_RGB.0,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                };
+                let (dw, dh) = (rc.right - BORDER * 2, rc.bottom - BORDER * 2);
                 SetStretchBltMode(dc, if p.zoom < 1.0 { HALFTONE } else { COLORONCOLOR });
-                StretchDIBits(
-                    dc,
-                    BORDER,
-                    BORDER,
-                    rc.right - BORDER * 2,
-                    rc.bottom - BORDER * 2,
-                    0,
-                    0,
-                    p.img.w as i32,
-                    p.img.h as i32,
-                    Some(p.img.px.as_ptr() as *const _),
-                    &bi,
-                    DIB_RGB_COLORS,
-                    SRCCOPY,
-                );
-            }
+                if let Some((src_dc, _, _)) = p.gdi {
+                    let _ = StretchBlt(dc, BORDER, BORDER, dw, dh, Some(src_dc), 0, 0, p.img.w as i32, p.img.h as i32, SRCCOPY);
+                } else {
+                    let bi = BITMAPINFO {
+                        bmiHeader: BITMAPINFOHEADER {
+                            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                            biWidth: p.img.w as i32,
+                            biHeight: -(p.img.h as i32),
+                            biPlanes: 1,
+                            biBitCount: 32,
+                            biCompression: BI_RGB.0,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    };
+                    StretchDIBits(
+                        dc,
+                        BORDER,
+                        BORDER,
+                        dw,
+                        dh,
+                        0,
+                        0,
+                        p.img.w as i32,
+                        p.img.h as i32,
+                        Some(p.img.px.as_ptr() as *const _),
+                        &bi,
+                        DIB_RGB_COLORS,
+                        SRCCOPY,
+                    );
+                }
+            });
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            if let Some(p) = pin(hwnd) {
+            if with_pin(hwnd, |p| {
                 p.grab = Some(POINT { x: x_lparam(lp), y: y_lparam(lp) });
+            })
+            .is_some()
+            {
                 SetCapture(hwnd);
             }
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            if let Some(g) = pin(hwnd).and_then(|p| p.grab).filter(|_| wp.0 & MK_LBUTTON != 0) {
+            if let Some(g) = with_pin(hwnd, |p| p.grab).flatten().filter(|_| wp.0 & MK_LBUTTON != 0) {
                 let mut c = POINT::default();
                 let _ = GetCursorPos(&mut c);
                 let _ = SetWindowPos(hwnd, None, c.x - g.x, c.y - g.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -230,17 +295,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            if let Some(p) = pin(hwnd) {
-                p.grab = None;
-            }
+            with_pin(hwnd, |p| p.grab = None);
             let _ = ReleaseCapture();
             LRESULT(0)
         }
         // Lost the mouse mid-drag (a capture started, Alt+Tab): stop following it.
         WM_CAPTURECHANGED => {
-            if let Some(p) = pin(hwnd) {
-                p.grab = None;
-            }
+            with_pin(hwnd, |p| p.grab = None);
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
@@ -250,18 +311,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSEWHEEL => {
             let delta = ((wp.0 >> 16) & 0xffff) as u16 as i16;
             let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
-            if let Some(p) = pin(hwnd) {
+            let action = with_pin(hwnd, |p| {
                 // One step per full notch (120), however finely the device reports it.
                 p.wheel += delta as i32;
                 let steps = p.wheel / WHEEL_DELTA as i32;
                 if steps == 0 {
-                    return LRESULT(0);
+                    return None;
                 }
                 p.wheel -= steps * WHEEL_DELTA as i32;
                 if ctrl {
                     let a = p.alpha as i32 + steps * 25;
                     p.alpha = a.clamp(40, 255) as u8;
-                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), p.alpha, LWA_ALPHA);
+                    Some((Some(p.alpha), None))
                 } else {
                     let old = p.zoom;
                     p.zoom = (p.zoom * 1.1f32.powi(steps)).clamp(0.1, 8.0);
@@ -269,9 +330,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         p.zoom = 1.0;
                     }
                     // Already as big or small as it goes: nothing to move or repaint.
-                    if p.zoom != old {
-                        resize(hwnd, p, Some(POINT { x: x_lparam(lp), y: y_lparam(lp) }));
-                    }
+                    (p.zoom != old).then_some((None, Some((p.img.w, p.img.h, p.zoom))))
+                }
+            })
+            .flatten();
+            if let Some((alpha, zoom)) = action {
+                if let Some(a) = alpha {
+                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), a, LWA_ALPHA);
+                }
+                if let Some((w, h, z)) = zoom {
+                    resize(hwnd, w, h, z, Some(POINT { x: x_lparam(lp), y: y_lparam(lp) }));
                 }
             }
             LRESULT(0)
@@ -313,12 +381,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         // A pinned image keeps its pixel size when dragged across monitors.
         WM_DPICHANGED => LRESULT(0),
         WM_NCDESTROY => {
-            let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Pin;
-            if !p.is_null() {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                drop(Box::from_raw(p));
-            }
-            PINS.with(|ps| ps.borrow_mut().retain(|h| *h != hwnd));
+            PINS.with(|ps| ps.borrow_mut().remove(&(hwnd.0 as isize)));
             crate::check_exit();
             LRESULT(0)
         }

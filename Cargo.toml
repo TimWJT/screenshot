@@ -1,6 +1,6 @@
 [package]
 name = "screenshot"
-version = "0.2.7"
+version = "0.2.8"
 description = "A tiny screenshot tool for Windows"
 authors = ["Tim"]
 edition = "2021"

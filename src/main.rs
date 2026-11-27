@@ -15,7 +15,7 @@ mod update;
 mod util;
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -40,8 +40,6 @@ const TIMER_TRAY: usize = 2;
 const TIMER_STANDBY: usize = 3;
 const TIMER_UPDATE: usize = 4;
 const TIMER_INSTALL: usize = 5;
-const STANDBY_REGION: PCWSTR = w!("Local\\TimWJT.Screenshot.Standby");
-const STANDBY_FULL: PCWSTR = w!("Local\\TimWJT.Screenshot.StandbyFull");
 const HK_MAIN: i32 = 1;
 const HK_PRTSC: i32 = 2;
 const COPYDATA_ARGS: usize = 0x5353;
@@ -79,13 +77,36 @@ thread_local! {
     static LAST_SAVED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     /// A newer release than this one, once a check has found it.
     static UPDATE: std::cell::RefCell<Option<update::Release>> = const { std::cell::RefCell::new(None) };
+    /// The last notification shown said a screenshot was copied; clicking it opens it to edit.
+    static COPY_BALLOON: Cell<bool> = const { Cell::new(false) };
     /// The last notification shown was about `UPDATE`.
     static UPDATE_BALLOON: Cell<bool> = const { Cell::new(false) };
     /// The version an automatic check last told the user about, so it only says so once.
     static UPDATE_TOLD: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     static DOWNLOADING: Cell<bool> = const { Cell::new(false) };
-    /// A downloaded installer, waiting for the capture being edited to finish.
-    static PENDING_INSTALL: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+    /// A downloaded installer and its verified signature, waiting for the capture being edited to finish.
+    static PENDING_INSTALL: std::cell::RefCell<Option<(std::path::PathBuf, Vec<u8>)>> = const { std::cell::RefCell::new(None) };
+    /// Per-instance token for standby event names, preventing other processes from squatting them.
+    static STANDBY_TOKEN: std::cell::OnceCell<String> = const { std::cell::OnceCell::new() };
+}
+
+fn standby_token() -> String {
+    STANDBY_TOKEN.with(|t| {
+        t.get_or_init(|| {
+            let pid = std::process::id();
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            format!("{pid}-{nanos:x}")
+        })
+        .clone()
+    })
+}
+
+fn standby_event_name(token: &str, full: bool) -> Vec<u16> {
+    let kind = if full { "StandbyFull" } else { "Standby" };
+    wide(&format!("Local\\TimWJT.Screenshot.{kind}.{token}"))
 }
 
 pub fn main_hwnd() -> HWND {
@@ -184,14 +205,16 @@ fn read_pin(bytes: &[u8]) -> Option<(capture::Image, i32, i32)> {
 struct Args {
     /// Internal: this process is a one-off capture started by the tray process.
     capture: bool,
-    /// Internal: wait, ready, to be a capture for the tray process with this ID.
-    standby: Option<u32>,
+    /// Internal: wait, ready, to be a capture for the tray process with this (PID, event token).
+    standby: Option<(u32, String)>,
     /// Close the tray app, its pins and any open capture (the uninstaller uses this).
     quit: bool,
     tray_only: bool,
     settings: bool,
     full: bool,
     delay: u32,
+    /// Internal, with `capture`: open the last copied screenshot to edit instead of capturing.
+    edit: bool,
 }
 
 fn parse_args<I: IntoIterator<Item = String>>(it: I) -> Args {
@@ -201,9 +224,14 @@ fn parse_args<I: IntoIterator<Item = String>>(it: I) -> Args {
         match s.as_str() {
             "--tray" => a.tray_only = true,
             "--capture" => a.capture = true,
-            "--standby" => a.standby = it.next().and_then(|n| n.parse().ok()),
+            "--standby" => {
+                if let (Some(pid), Some(tok)) = (it.next().and_then(|n| n.parse().ok()), it.next()) {
+                    a.standby = Some((pid, tok));
+                }
+            }
             "--quit" => a.quit = true,
             "--full" => a.full = true,
+            "--edit" => a.edit = true,
             "--settings" => a.settings = true,
             // Only take the next word if it's a number, so "--delay --full" keeps --full.
             "--delay" => a.delay = it.next_if(|n| n.parse::<u32>().is_ok()).and_then(|n| n.parse().ok()).unwrap_or(3),
@@ -237,7 +265,7 @@ pub fn capture_after(full: bool, secs: u32, ms: u32) {
     // to take its bubble off screen so it isn't in the screenshot.
     let ms = if countdown::cancel() { ms.max(120) } else { ms };
     if ms == 0 {
-        capture_now(full);
+        capture_now(full, false);
     } else {
         PENDING_FULL.with(|p| p.set(full));
         unsafe {
@@ -256,12 +284,14 @@ fn capture_busy() -> bool {
 // 100+ MB of memory around after the editor closes, and only exiting gives it back, so the
 // tray process never touches Direct2D and stays at a couple of megabytes. A standby child is
 // started ahead of time, so a capture doesn't wait for a process to start up.
-fn capture_now(full: bool) {
+fn capture_now(full: bool, flush: bool) {
     if capture_busy() {
         return;
     }
     unsafe {
-        let _ = DwmFlush();
+        if flush {
+            let _ = DwmFlush();
+        }
         // Let the child take the foreground; this process got the hotkey, so it may pass that on.
         let _ = AllowSetForegroundWindow(ASFW_ANY);
     }
@@ -284,6 +314,19 @@ fn capture_now(full: bool) {
     }
 }
 
+/// Open the last copied screenshot in a new editor, unless one is already open.
+fn edit_last_copy() {
+    if capture_busy() {
+        return;
+    }
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+    if spawn_self(&["--capture".into(), "--edit".into()]) {
+        LAST_LAUNCH.with(|t| t.set(Some(std::time::Instant::now())));
+    }
+}
+
 fn spawn_self(args: &[String]) -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     let mut cmd = wide(&format!("\"{}\" {}", exe.display(), args.join(" ")));
@@ -302,8 +345,9 @@ fn spawn_self(args: &[String]) -> bool {
 }
 
 fn wake_standby(full: bool) -> bool {
+    let name = standby_event_name(&standby_token(), full);
     unsafe {
-        let Ok(ev) = OpenEventW(EVENT_MODIFY_STATE, false, if full { STANDBY_FULL } else { STANDBY_REGION }) else {
+        let Ok(ev) = OpenEventW(EVENT_MODIFY_STATE, false, pcwstr(&name)) else {
             return false;
         };
         let ok = SetEvent(ev).is_ok();
@@ -313,29 +357,33 @@ fn wake_standby(full: bool) -> bool {
 }
 
 fn start_standby() {
+    let tok = standby_token();
+    let name = standby_event_name(&tok, false);
     unsafe {
-        if let Ok(ev) = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, STANDBY_REGION) {
+        if let Ok(ev) = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, pcwstr(&name)) {
             let _ = CloseHandle(ev);
             return;
         }
     }
-    spawn_self(&["--standby".into(), std::process::id().to_string()]);
+    spawn_self(&["--standby".into(), std::process::id().to_string(), tok]);
 }
 
 /// Load everything a capture needs, then wait to be woken by the tray process.
-fn standby_main(tray_pid: u32) {
+fn standby_main(tray_pid: u32, token: &str) {
+    let region_name = standby_event_name(token, false);
+    let full_name = standby_event_name(token, true);
     unsafe {
         let Ok(tray) = OpenProcess(PROCESS_SYNCHRONIZE, false, tray_pid) else { return };
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         gfx::with(|_| ());
         overlay::warm_gpu_now();
-        let Ok(region) = CreateEventW(None, false, false, STANDBY_REGION) else { return };
+        let Ok(region) = CreateEventW(None, false, false, pcwstr(&region_name)) else { return };
         if GetLastError() == ERROR_ALREADY_EXISTS {
             // Another standby is already waiting.
             let _ = CloseHandle(region);
             return;
         }
-        let Ok(full) = CreateEventW(None, false, false, STANDBY_FULL) else { return };
+        let Ok(full) = CreateEventW(None, false, false, pcwstr(&full_name)) else { return };
         dim::prepare();
         // The dim window is a top-level window, so keep its messages moving while waiting.
         let handles = [region, full, tray];
@@ -369,14 +417,33 @@ pub fn check_exit() {
     }
 }
 
-fn capture_main(full: bool) {
+fn capture_main(full: bool, edit: bool) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
-    run_capture(full);
+    if edit {
+        run_edit();
+    } else {
+        run_capture(full);
+    }
+}
+
+/// Open the last copied screenshot in the editor again: laid over the screen, centred on the
+/// monitor under the mouse and already selected, so drawing on it works as on a new capture.
+fn run_edit() {
+    let path = capture::last_copy_path();
+    let Some(img) = Image::read_raw(&path) else {
+        error_box(HWND::default(), "That screenshot is no longer available. Copy a new one and click its notification.");
+        return;
+    };
+    run_capture_with(false, Some(img));
 }
 
 fn run_capture(full: bool) {
+    run_capture_with(full, None);
+}
+
+fn run_capture_with(full: bool, edit: Option<Image>) {
     unsafe {
         // One editor at a time, even if two captures were started in quick succession.
         let Ok(busy) = CreateMutexW(None, false, w!("TimWJT.Screenshot.Overlay")) else { return };
@@ -390,8 +457,13 @@ fn run_capture(full: bool) {
         overlay::warm_gpu();
         settings::load();
         match capture::grab_screen() {
-            Some(shot) => {
-                overlay::open(shot, full);
+            Some(mut shot) => {
+                let select = edit.map(|img| {
+                    let mut p = POINT::default();
+                    let _ = GetCursorPos(&mut p);
+                    shot.paste_centered(&img, p.x, p.y)
+                });
+                overlay::open(shot, full, select);
                 if !overlay::is_open() {
                     dim::close();
                     error_box(HWND::default(), "Could not open the capture window. Try again; if it keeps failing, restart Screenshot.");
@@ -441,8 +513,8 @@ fn update_done(done: update::Done) {
         update::Done::Checked { manual: true, result: Err(e) } => error_box(HWND::default(), &format!("Could not check for updates.\n\n{e}")),
         // Automatic checks stay quiet when offline.
         update::Done::Checked { .. } => {}
-        update::Done::Downloaded(Ok(path)) => {
-            PENDING_INSTALL.with(|p| *p.borrow_mut() = Some(path));
+        update::Done::Downloaded(Ok((path, sig))) => {
+            PENDING_INSTALL.with(|p| *p.borrow_mut() = Some((path, sig)));
             install_when_free();
         }
         update::Done::Downloaded(Err(e)) => {
@@ -495,7 +567,13 @@ fn install_when_free() {
         }
         let _ = KillTimer(Some(main_hwnd()), TIMER_INSTALL);
     }
-    if let Some(path) = PENDING_INSTALL.with(|p| p.borrow_mut().take()) {
+    if let Some((path, sig)) = PENDING_INSTALL.with(|p| p.borrow_mut().take()) {
+        if !update::verify_file(&path, &sig) {
+            DOWNLOADING.with(|d| d.set(false));
+            let _ = std::fs::remove_file(&path);
+            error_box(HWND::default(), "The downloaded installer changed on disk before it could run, so it was not started.");
+            return;
+        }
         run_installer(&path);
     }
 }
@@ -566,7 +644,10 @@ fn quit_running() {
 
 /// Packed (mods << 32 | vk) pairs the hook should catch, up to two.
 static HOOK_KEYS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-static HOOK_THREAD: AtomicIsize = AtomicIsize::new(0);
+/// Win32 thread ID of the low-level keyboard hook thread, or 0 when not running.
+static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
+/// Whether a keyboard hook thread is currently desired (resolves start/stop races).
+static HOOK_WANTED: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "system" fn keyboard_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code >= 0 && (wp.0 as u32 == WM_KEYDOWN || wp.0 as u32 == WM_SYSKEYDOWN) {
@@ -609,32 +690,57 @@ unsafe extern "system" fn keyboard_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LR
 }
 
 fn ensure_hook_thread() {
-    if HOOK_THREAD.load(Ordering::Relaxed) != 0 {
+    HOOK_WANTED.store(true, Ordering::Release);
+    if HOOK_THREAD.compare_exchange(0, u32::MAX, Ordering::AcqRel, Ordering::Acquire).is_err() {
         return;
     }
-    HOOK_THREAD.store(1, Ordering::Relaxed);
     std::thread::spawn(|| unsafe {
-        let install = || SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), Some(hinstance()), 0).ok();
-        let mut hook = install();
-        // Windows quietly removes a low-level hook that once answers too slowly (say, after the
-        // idle tray app was paged out), and the shortcut would stop working. So put it back
-        // every few minutes; the new one goes in first so no key slips past in between.
-        SetTimer(None, 0, 5 * 60 * 1000, None);
+        let tid = GetCurrentThreadId();
+        // Force a message queue before publishing tid so stop_hook_thread can post WM_QUIT.
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            if msg.message == WM_TIMER && msg.hwnd.is_invalid() {
-                let fresh = install();
-                if fresh.is_some() {
-                    if let Some(old) = std::mem::replace(&mut hook, fresh) {
-                        let _ = UnhookWindowsHookEx(old);
+        let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
+        HOOK_THREAD.store(tid, Ordering::Release);
+        if HOOK_WANTED.load(Ordering::Acquire) {
+            let install = || SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), Some(hinstance()), 0).ok();
+            let mut hook = install();
+            // Windows quietly removes a low-level hook that once answers too slowly (say, after the
+            // idle tray app was paged out), and the shortcut would stop working. So put it back
+            // every few minutes; the new one goes in first so no key slips past in between.
+            let timer = SetTimer(None, 0, 5 * 60 * 1000, None);
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                if msg.message == WM_TIMER && msg.hwnd.is_invalid() {
+                    let fresh = install();
+                    if fresh.is_some() {
+                        if let Some(old) = std::mem::replace(&mut hook, fresh) {
+                            let _ = UnhookWindowsHookEx(old);
+                        }
                     }
+                    continue;
                 }
-                continue;
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
             }
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            let _ = KillTimer(None, timer);
+            if let Some(h) = hook {
+                let _ = UnhookWindowsHookEx(h);
+            }
+        }
+        let _ = HOOK_THREAD.compare_exchange(tid, 0, Ordering::AcqRel, Ordering::Acquire);
+        // If another caller asked for the hook while we were shutting down, respawn cleanly.
+        if HOOK_WANTED.load(Ordering::Acquire) {
+            ensure_hook_thread();
         }
     });
+}
+
+fn stop_hook_thread() {
+    HOOK_WANTED.store(false, Ordering::Release);
+    let tid = HOOK_THREAD.load(Ordering::Acquire);
+    if tid != 0 && tid != u32::MAX {
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 /// Stop listening for the shortcuts while Settings is in front, so pressing them in the
@@ -675,6 +781,8 @@ pub fn apply_hotkeys() {
     }
     if !hooked.is_empty() {
         ensure_hook_thread();
+    } else {
+        stop_hook_thread();
     }
     update_tray_tip();
 }
@@ -748,6 +856,7 @@ fn tray_balloon(title: &str, text: &str) {
     // Clicking this one shouldn't act on what an earlier notification was about.
     LAST_SAVED.with(|s| s.borrow_mut().take());
     UPDATE_BALLOON.with(|u| u.set(false));
+    COPY_BALLOON.with(|c| c.set(false));
     let mut nid = tray_data();
     nid.uFlags = NIF_INFO;
     nid.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON;
@@ -778,10 +887,20 @@ fn balloon_icon() -> HICON {
     })
 }
 
+/// Reject UNC/network shares (including mixed-separator forms like `\/` or `/\`) and relative paths
+/// before handing a path to Explorer or ShellExecute.
+fn is_safe_local_path(path: &str) -> bool {
+    let p = std::path::Path::new(path);
+    !path.starts_with(['\\', '/']) && p.is_absolute()
+}
+
 /// Open Explorer on the file's folder with the file selected, or just the folder if the file
 /// has gone since. Through the shell rather than an explorer.exe command line, so nothing in the
 /// path can be read as an option.
 fn show_in_folder(path: &str) {
+    if !is_safe_local_path(path) {
+        return;
+    }
     let p = wide(path);
     unsafe {
         let item = ILCreateFromPathW(pcwstr(&p));
@@ -862,8 +981,11 @@ fn tray_menu() {
             CMD_FOLDER => {
                 let dir = settings::get().save_path();
                 let _ = std::fs::create_dir_all(&dir);
-                let d = wide(&dir.to_string_lossy());
-                ShellExecuteW(None, w!("open"), pcwstr(&d), None, None, SW_SHOWNORMAL);
+                let dir_str = dir.to_string_lossy();
+                if is_safe_local_path(&dir_str) && dir.is_dir() {
+                    let d = wide(&dir_str);
+                    ShellExecuteW(None, w!("open"), pcwstr(&d), None, None, SW_SHOWNORMAL);
+                }
             }
             CMD_UNPIN => pin::close_all(),
             CMD_SETTINGS => settings::show(),
@@ -892,6 +1014,11 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     if UPDATE_BALLOON.with(|u| u.replace(false)) {
                         offer_update();
                     }
+                    // A "Screenshot copied" notification: open it in the editor again.
+                    else if COPY_BALLOON.with(|c| c.replace(false)) {
+                        LAST_SAVED.with(|s| s.borrow_mut().take());
+                        edit_last_copy();
+                    }
                     // A "Screenshot saved" notification: show the file in its folder.
                     else if let Some(path) = LAST_SAVED.with(|s| s.borrow_mut().take()) {
                         show_in_folder(&path);
@@ -903,7 +1030,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_TIMER if wp.0 == TIMER_CAPTURE => {
             let _ = KillTimer(Some(hwnd), TIMER_CAPTURE);
-            capture_now(PENDING_FULL.with(|p| p.get()));
+            capture_now(PENDING_FULL.with(|p| p.get()), true);
             LRESULT(0)
         }
         WM_TIMER if wp.0 == TIMER_STANDBY => {
@@ -942,8 +1069,12 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_COPYDATA => {
             let cds = &*(lp.0 as *const COPYDATASTRUCT);
-            // Empty data (a copy that wasn't saved) can arrive with no buffer at all.
-            let bytes: &[u8] = if cds.lpData.is_null() { &[] } else { std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize) };
+            // Empty data (a copy that wasn't saved) can arrive with no buffer or zero length.
+            let bytes: &[u8] = if cds.lpData.is_null() || cds.cbData == 0 {
+                &[]
+            } else {
+                std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize)
+            };
             let text = || {
                 let words: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
                 String::from_utf16_lossy(&words)
@@ -957,9 +1088,22 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         run_args(&args);
                     }
                 }
-                COPYDATA_SAVED => saved_balloon("Screenshot saved", text()),
-                COPYDATA_COPIED if bytes.is_empty() => tray_balloon("Screenshot copied", "Paste it anywhere with Ctrl+V."),
-                COPYDATA_COPIED => saved_balloon("Screenshot copied and saved", text()),
+                COPYDATA_SAVED => {
+                    let path = text();
+                    if is_safe_local_path(&path) {
+                        saved_balloon("Screenshot saved", path);
+                    }
+                }
+                COPYDATA_COPIED if bytes.is_empty() => {
+                    tray_balloon("Screenshot copied", "Paste it anywhere with Ctrl+V.\nClick here to edit it.");
+                    COPY_BALLOON.with(|c| c.set(true));
+                }
+                COPYDATA_COPIED => {
+                    let path = text();
+                    let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    tray_balloon("Screenshot copied and saved", &format!("Saved as {name}.\nClick here to edit it."));
+                    COPY_BALLOON.with(|c| c.set(true));
+                }
                 COPYDATA_COLOR => tray_balloon(&format!("Copied {}", text()), "Paste the colour code anywhere with Ctrl+V."),
                 COPYDATA_PIN => match read_pin(bytes) {
                     Some((img, x, y)) => pin::open(img, x, y),
@@ -971,6 +1115,8 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_DESTROY => {
             remove_tray();
+            // Don't leave the last copied screenshot lying in the temp folder.
+            let _ = std::fs::remove_file(capture::last_copy_path());
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -1015,8 +1161,8 @@ fn main() {
     let args = parse_args(raw_args.clone());
     if args.capture || args.standby.is_some() {
         match args.standby {
-            Some(pid) => standby_main(pid),
-            None => capture_main(args.full),
+            Some((pid, ref tok)) => standby_main(pid, tok),
+            None => capture_main(args.full, args.edit),
         }
         // Everything is saved by now. Exiting normally runs the Direct2D and Direct3D teardown,
         // which faults (0x87A) once the windows are gone, and Windows then spends seconds on a
@@ -1075,7 +1221,12 @@ fn main() {
     add_tray_retrying();
     apply_hotkeys();
     settings::prefer_power_saving_gpu();
-    start_standby();
+    // Skip pre-warming standby if this launch is about to start an immediate capture,
+    // avoiding a simultaneous double-D3D11 startup; capture_now schedules standby afterwards.
+    let immediate_capture = !args.tray_only && !args.settings && args.delay == 0;
+    if !immediate_capture {
+        start_standby();
+    }
     // Off this thread: the temp folder can hold thousands of files.
     std::thread::spawn(update::clean_up);
     // The first update check waits a minute, to stay out of the way while Windows starts up.
@@ -1128,5 +1279,24 @@ mod tests {
         assert!(args("--capture --full").capture);
         let none = args("--unknown");
         assert!(!none.full && !none.tray_only && none.delay == 0);
+    }
+
+    #[test]
+    fn validates_local_paths_and_pin_payloads() {
+        assert!(is_safe_local_path(r"C:\Users\Tim\Pictures\shot.png"));
+        assert!(!is_safe_local_path(r"\\attacker\share\shot.png"));
+        assert!(!is_safe_local_path(r"\/attacker\share\shot.png"));
+        assert!(!is_safe_local_path(r"/\attacker\share\shot.png"));
+        assert!(!is_safe_local_path("relative\\shot.png"));
+
+        let mut payload = Vec::new();
+        for v in [10i32, 20, 2, 1] {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+        payload.extend_from_slice(&[255u8; 8]);
+        let (img, x, y) = read_pin(&payload).unwrap();
+        assert_eq!((img.w, img.h, x, y), (2, 1, 10, 20));
+        assert!(read_pin(&payload[..15]).is_none());
+        assert!(read_pin(&payload[..20]).is_none());
     }
 }

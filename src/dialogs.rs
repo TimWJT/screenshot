@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::{COLORREF, HWND};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Controls::Dialogs::*;
 use windows::Win32::UI::Shell::*;
@@ -46,19 +46,18 @@ pub fn save_as(owner: HWND, dir: &Path, name: &str) -> Option<PathBuf> {
 /// `rgb` and `custom` (the dialog's row of saved colours) are 0xRRGGBB in and out.
 pub fn choose_color(owner: HWND, rgb: u32, custom: &mut [u32; 16]) -> Option<u32> {
     // 0xRRGGBB and COLORREF's 0x00BBGGRR are each other's byte swap.
-    let swap = |c: u32| ((c & 0xff) << 16) | (c & 0xff00) | ((c >> 16) & 0xff);
-    let mut refs = custom.map(|c| COLORREF(swap(c)));
+    let mut refs = custom.map(crate::util::colorref);
     let mut cc = CHOOSECOLORW {
         lStructSize: size_of::<CHOOSECOLORW>() as u32,
         hwndOwner: owner,
-        rgbResult: COLORREF(swap(rgb)),
+        rgbResult: crate::util::colorref(rgb),
         lpCustColors: refs.as_mut_ptr(),
         Flags: CC_RGBINIT | CC_FULLOPEN,
         ..Default::default()
     };
     let ok = unsafe { ChooseColorW(&mut cc).as_bool() };
-    *custom = refs.map(|c| swap(c.0));
-    ok.then(|| swap(cc.rgbResult.0))
+    *custom = refs.map(|c| crate::util::colorref(c.0).0);
+    ok.then(|| crate::util::colorref(cc.rgbResult.0).0)
 }
 
 pub fn pick_folder(owner: HWND, initial: &Path) -> Option<String> {

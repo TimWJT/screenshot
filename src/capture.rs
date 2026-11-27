@@ -47,7 +47,6 @@ impl Image {
         avg(sum[0]) << 16 | avg(sum[1]) << 8 | avg(sum[2])
     }
 
-    /// The `w`×`h` block at (x, y), which must lie inside the image.
     /// The sub-rectangle (x, y, w, h), clamped to the image.
     pub fn crop(&self, x: u32, y: u32, w: u32, h: u32) -> Image {
         let x = x.min(self.w);
@@ -70,6 +69,65 @@ pub struct Shot {
     pub img: Image,
 }
 
+impl Shot {
+    /// Lay `img` over the screenshot, centred in the work area of the monitor under (cx, cy)
+    /// (screen coordinates), and keep it on the captured screen. Returns where it went, in the
+    /// screenshot's own coordinates (left, top, right, bottom).
+    pub fn paste_centered(&mut self, img: &Image, cx: i32, cy: i32) -> (i32, i32, i32, i32) {
+        let (sw, sh) = (self.img.w as i32, self.img.h as i32);
+        let at = RECT { left: cx, top: cy, right: cx + 1, bottom: cy + 1 };
+        let area = work_area(at).unwrap_or(RECT { left: self.x, top: self.y, right: self.x + sw, bottom: self.y + sh });
+        let (w, h) = ((img.w as i32).min(sw), (img.h as i32).min(sh));
+        let mid_x = (area.left + area.right) / 2 - self.x;
+        let mid_y = (area.top + area.bottom) / 2 - self.y;
+        let l = (mid_x - w / 2).clamp(0, sw - w);
+        let t = (mid_y - h / 2).clamp(0, sh - h);
+        for row in 0..h as usize {
+            let src = row * img.w as usize * 4;
+            let dst = ((t as usize + row) * self.img.w as usize + l as usize) * 4;
+            self.img.px[dst..dst + w as usize * 4].copy_from_slice(&img.px[src..src + w as usize * 4]);
+        }
+        (l, t, l + w, t + h)
+    }
+}
+
+/// The last copied screenshot, kept so clicking the "copied" notification can open it again.
+/// Raw pixels rather than a PNG: writing it is quick and reading it needs no decoder.
+pub fn last_copy_path() -> std::path::PathBuf {
+    std::env::temp_dir().join("Screenshot_last_copy.bin")
+}
+
+/// Cap raw temp-file reads (256 MiB, well above a dual-4K capture) to prevent unbounded allocation.
+const MAX_RAW_BYTES: u64 = 256 << 20;
+
+impl Image {
+    pub fn write_raw(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let mut out = Vec::with_capacity(8 + self.px.len());
+        out.extend_from_slice(&self.w.to_le_bytes());
+        out.extend_from_slice(&self.h.to_le_bytes());
+        out.extend_from_slice(&self.px);
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(format!(".{}.tmp", std::process::id()));
+        let tmp = std::path::PathBuf::from(tmp);
+        std::fs::write(&tmp, out)?;
+        std::fs::rename(&tmp, path).inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+    }
+
+    pub fn read_raw(path: &std::path::Path) -> Option<Image> {
+        let meta = std::fs::metadata(path).ok()?;
+        if meta.len() > MAX_RAW_BYTES {
+            return None;
+        }
+        let bytes = std::fs::read(path).ok()?;
+        let w = u32::from_le_bytes(bytes.get(0..4)?.try_into().ok()?);
+        let h = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?);
+        let px = bytes.get(8..)?;
+        (w > 0 && h > 0 && px.len() as u64 == w as u64 * h as u64 * 4).then(|| Image { w, h, px: px.to_vec() })
+    }
+}
+
 pub fn grab_screen() -> Option<Shot> {
     unsafe {
         let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
@@ -81,36 +139,41 @@ pub fn grab_screen() -> Option<Shot> {
         }
         let screen = GetDC(None);
         let mem = CreateCompatibleDC(Some(screen));
-        let bi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits: *mut c_void = std::ptr::null_mut();
-        let Ok(dib) = CreateDIBSection(Some(mem), &bi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+        let bmp = CreateCompatibleBitmap(screen, w, h);
+        if bmp.is_invalid() {
             let _ = DeleteDC(mem);
             ReleaseDC(None, screen);
             return None;
-        };
-        let old = SelectObject(mem, dib.into());
+        }
+        let old = SelectObject(mem, bmp.into());
         let ok = BitBlt(mem, 0, 0, w, h, Some(screen), x, y, SRCCOPY | CAPTUREBLT).is_ok();
+        SelectObject(mem, old);
         let mut px = Vec::new();
-        if ok && !bits.is_null() {
+        if ok {
+            let mut bi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
             let len = w as usize * h as usize * 4;
-            px = std::slice::from_raw_parts(bits as *const u8, len).to_vec();
-            for a in px.iter_mut().skip(3).step_by(4) {
-                *a = 255;
+            px = vec![0u8; len];
+            let lines = GetDIBits(mem, bmp, 0, h as u32, Some(px.as_mut_ptr() as *mut c_void), &mut bi, DIB_RGB_COLORS);
+            if lines == 0 {
+                px.clear();
+            } else {
+                for a in px.iter_mut().skip(3).step_by(4) {
+                    *a = 255;
+                }
             }
         }
-        SelectObject(mem, old);
-        let _ = DeleteObject(dib.into());
+        let _ = DeleteObject(bmp.into());
         let _ = DeleteDC(mem);
         ReleaseDC(None, screen);
         if px.is_empty() {
@@ -180,5 +243,26 @@ pub fn work_area(r: RECT) -> Option<RECT> {
         let mon = MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         GetMonitorInfoW(mon, &mut mi).as_bool().then_some(mi.rcWork)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_image_round_trip_and_validation() {
+        let dir = std::env::temp_dir().join(format!("ss-raw-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("last.bin");
+        let img = Image { w: 3, h: 2, px: (0..24u8).collect() };
+        img.write_raw(&path).unwrap();
+        let back = Image::read_raw(&path).unwrap();
+        assert_eq!((back.w, back.h, back.px), (3, 2, img.px));
+
+        // Truncated file is rejected.
+        std::fs::write(&path, [3, 0, 0, 0, 2, 0, 0, 0, 1, 2]).unwrap();
+        assert!(Image::read_raw(&path).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -38,7 +38,7 @@ Running `screenshot.exe` also starts a capture, and puts the app in the tray if 
 | **Region, window or full screen** | Drag a box, click a window to grab all of it, or press `F` for the whole monitor. `Ctrl`+`A` selects the monitor without the taskbar; press it again to include the taskbar, and again to go back. |
 | **Magnifier** | Hold `Shift`, before or after selecting, for a zoomed view of the pixels under the cursor, with coordinates and the colour's hex code. Arrow keys move the cursor one pixel at a time. Settings can keep it on all the time. |
 | **Adjust** | Drag the edges or handles to resize the selection, drag inside it to move it, or nudge it with the arrow keys. |
-| **Draw** | Rectangle, ellipse, arrow, line, pen, highlighter, text, numbered steps and pixelate. Eight colours plus a colour picker, three sizes (the mouse wheel fine-tunes), filled or outlined shapes. |
+| **Draw** | Rectangle, ellipse, arrow, line, pen, highlighter, text and eyedropper. Eight colours plus a colour picker, three sizes (the mouse wheel fine-tunes), filled or outlined shapes. |
 | **Edit** | Move, recolour, resize or delete anything you drew with the select tool. Undo and redo everything. |
 | **Copy** | `Enter`, `Ctrl`+`C` or double-click. A notification says it's on the clipboard. |
 | **Save** | `Ctrl`+`S` saves a PNG straight to `Pictures\Screenshots` and closes; click the notification to see it in its folder. `Ctrl`+`Shift`+`S` picks a name, folder, or JPEG. Optionally every copied screenshot is also saved there automatically. |
@@ -70,7 +70,7 @@ Once something is selected:
 | `V` | Select and move |
 | `R` `E` `A` `L` | Rectangle, ellipse, arrow, line |
 | `P` `H` | Pen, highlighter |
-| `T` `N` `B` | Text, numbered step, pixelate |
+| `T` `I` | Text, eyedropper (picks colour & copies hex; scroll to average more pixels) |
 | `1` `2` `3` / mouse wheel | Size |
 | `F` | Filled shapes on/off |
 | `Shift` while drawing | Straight lines at 45° steps, squares and circles |

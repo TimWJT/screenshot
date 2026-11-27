@@ -72,6 +72,9 @@ jobs:
           # A fixed version, whatever the runner image happens to have, so a new Inno Setup can't
           # change or break the installer unnoticed. Bump it by hand.
           choco install innosetup --version 6.7.1 -y --no-progress --allow-downgrade
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          $sig = Get-AuthenticodeSignature $iscc
+          if ($sig.Status -ne 'Valid') { throw "Inno Setup ISCC.exe has invalid Authenticode signature: $($sig.Status)" }
           "${env:ProgramFiles(x86)}\Inno Setup 6" >> $env:GITHUB_PATH
 
       # Smart App Control blocks unsigned programs outright, so a tagged release is Authenticode
