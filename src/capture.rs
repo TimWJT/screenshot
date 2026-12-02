@@ -78,10 +78,18 @@ impl Shot {
         let at = RECT { left: cx, top: cy, right: cx + 1, bottom: cy + 1 };
         let area = work_area(at).unwrap_or(RECT { left: self.x, top: self.y, right: self.x + sw, bottom: self.y + sh });
         let (w, h) = ((img.w as i32).min(sw), (img.h as i32).min(sh));
-        let mid_x = (area.left + area.right) / 2 - self.x;
-        let mid_y = (area.top + area.bottom) / 2 - self.y;
-        let l = (mid_x - w / 2).clamp(0, sw - w);
-        let t = (mid_y - h / 2).clamp(0, sh - h);
+        let mid_x = (area.left + area.right) / 2 - w / 2;
+        let mid_y = (area.top + area.bottom) / 2 - h / 2;
+        self.paste_at(img, mid_x, mid_y)
+    }
+
+    /// Lay `img` over the screenshot with its top-left at (x, y) (screen coordinates), moved
+    /// just enough to stay on the captured screen. Returns where it went, as `paste_centered`.
+    pub fn paste_at(&mut self, img: &Image, x: i32, y: i32) -> (i32, i32, i32, i32) {
+        let (sw, sh) = (self.img.w as i32, self.img.h as i32);
+        let (w, h) = ((img.w as i32).min(sw), (img.h as i32).min(sh));
+        let l = (x - self.x).clamp(0, sw - w);
+        let t = (y - self.y).clamp(0, sh - h);
         for row in 0..h as usize {
             let src = row * img.w as usize * 4;
             let dst = ((t as usize + row) * self.img.w as usize + l as usize) * 4;
@@ -95,6 +103,11 @@ impl Shot {
 /// Raw pixels rather than a PNG: writing it is quick and reading it needs no decoder.
 pub fn last_copy_path() -> std::path::PathBuf {
     std::env::temp_dir().join("Screenshot_last_copy.bin")
+}
+
+/// A pinned screenshot handed to the editor to draw on, named after the pin's window.
+pub fn pin_edit_path(pin: isize) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("Screenshot_pin_{pin:x}.bin"))
 }
 
 /// Cap raw temp-file reads (256 MiB, well above a dual-4K capture) to prevent unbounded allocation.

@@ -306,6 +306,10 @@ struct Overlay {
     sample: i32,
     /// "Copied #RRGGBB", its colour and where it was copied, shown briefly near the cursor.
     toast: Option<(String, u32, i32, i32)>,
+    /// Copy as soon as an area is picked (the "copy as soon as I select" setting).
+    instant: bool,
+    /// Drawing on a pinned screenshot: the pin's window in the tray app, which gets the result.
+    pin: Option<isize>,
 }
 
 const SAMPLE_MAX: i32 = 15;
@@ -331,8 +335,9 @@ fn with<R: Default>(f: impl FnOnce(&mut Overlay) -> R) -> R {
 }
 
 /// `select`, in the screenshot's coordinates (left, top, right, bottom), starts with that area
-/// selected, as when an earlier screenshot is opened again for editing.
-pub fn open(shot: Shot, full: bool, select: Option<(i32, i32, i32, i32)>) {
+/// selected, as when an earlier screenshot is opened again for editing. `pin` is the pinned
+/// screenshot being drawn on, if it's one: finishing puts the result back on that pin.
+pub fn open(shot: Shot, full: bool, select: Option<(i32, i32, i32, i32)>, pin: Option<isize>) {
     if is_open() {
         return;
     }
@@ -413,7 +418,13 @@ pub fn open(shot: Shot, full: bool, select: Option<(i32, i32, i32, i32)>) {
             pick_used: false,
             sample: 1,
             toast: None,
+            instant: cfg.instant_copy && select.is_none(),
+            pin,
         };
+        if pin.is_some() {
+            // Opened to draw on, so start with a drawing tool rather than Select.
+            o.tool = Tool::Pen;
+        }
         if let Some((l, t, r, b)) = select {
             o.region = IRect { l, t, r, b }.clip(&o.screen());
         } else if full {
@@ -466,7 +477,27 @@ fn exported() -> Option<(HWND, Image)> {
     Some((hwnd, img?))
 }
 
+/// Copy at once, without showing the editor's tools: a full-screen capture with the "copy as
+/// soon as I select" setting on.
+pub fn copy_now() {
+    run(Act::Copy);
+}
+
+/// Where the result goes back to, when drawing on a pinned screenshot: the pin and the
+/// screen position of the selection's top-left.
+fn pin_target() -> Option<(isize, i32, i32)> {
+    with(|o| o.pin.and_then(|id| o.region.map(|r| (id, r.l + o.shot.x, r.t + o.shot.y))))
+}
+
+/// After copying or saving a pinned screenshot that was drawn on, put it back on its pin.
+fn put_back(target: Option<(isize, i32, i32)>, img: Image) {
+    if let Some((id, x, y)) = target {
+        crate::repin_image(id, img, x, y);
+    }
+}
+
 fn run(act: Act) {
+    let target = pin_target();
     match act {
         Act::None => {}
         Act::Close => close(),
@@ -485,6 +516,7 @@ fn run(act: Act) {
             // Kept for the notification, which opens it again for editing when clicked.
             let _ = img.write_raw(&capture::last_copy_path());
             crate::notify_copied(saved.as_deref());
+            put_back(target, img);
         }
         Act::Save => {
             let Some((hwnd, img)) = exported() else { return };
@@ -492,6 +524,7 @@ fn run(act: Act) {
                 Ok(path) => {
                     close();
                     crate::notify_saved(&path);
+                    put_back(target, img);
                 }
                 // Keep the editor open so the capture isn't lost.
                 Err(msg) => crate::error_box(hwnd, &msg),
@@ -507,13 +540,17 @@ fn run(act: Act) {
                 }
                 close();
                 crate::notify_saved(&path);
+                put_back(target, img);
             }
         }
         Act::Pin => {
             let Some((x, y)) = with(|o| o.region.map(|r| (r.l + o.shot.x, r.t + o.shot.y))) else { return };
             let Some((_, img)) = exported() else { return };
             close();
-            crate::pin_image(img, x, y);
+            match target {
+                Some(_) => put_back(target, img),
+                None => crate::pin_image(img, x, y),
+            }
         }
         Act::ColorDialog => {
             let Some((hwnd, color)) = with(|o| Some((o.hwnd, o.color))) else { return };
@@ -744,6 +781,15 @@ impl Overlay {
             return Some(IRect::pixels(ax, ay, self.mx, self.my).clip(&self.screen()).unwrap_or(IRect { l: ax, t: ay, r: ax, b: ay }));
         }
         self.region
+    }
+
+    /// Enter or a double-click: copy, or put a pinned screenshot back on its pin.
+    fn done(&self) -> Act {
+        if self.pin.is_some() {
+            Act::Pin
+        } else {
+            Act::Copy
+        }
     }
 
     fn editing(&self) -> bool {
@@ -1092,7 +1138,7 @@ impl Overlay {
                     self.drag = Drag::MoveAnnot { idx: i, lx: x as f32, ly: y as f32, moved: false };
                 } else if r.contains(x, y) {
                     if dbl {
-                        return Act::Copy;
+                        return self.done();
                     }
                     self.selected = None;
                     self.drag = Drag::MoveRegion { ax: x, ay: y, orig: r };
@@ -1237,6 +1283,9 @@ impl Overlay {
                 }
                 if self.region.is_none() {
                     self.update_hover();
+                } else if self.instant && !key_down(VK_CONTROL) {
+                    // Holding Ctrl when letting go keeps the editor open instead.
+                    act = Act::Copy;
                 }
             }
             Drag::Draw => {
@@ -1374,8 +1423,16 @@ impl Overlay {
             match vk {
                 VK_RETURN | VK_SPACE => {
                     self.region = self.hover;
+                    if self.instant && self.region.is_some() {
+                        return Act::Copy;
+                    }
                 }
-                VK_F => self.region = Some(self.monitor_at(self.mx, self.my).0),
+                VK_F => {
+                    self.region = Some(self.monitor_at(self.mx, self.my).0);
+                    if self.instant {
+                        return Act::Copy;
+                    }
+                }
                 VK_A if ctrl => self.select_all(),
                 VK_C if !ctrl => self.start_pick(),
                 VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN => nudge_cursor(vk, if shift { 10 } else { 1 }),
@@ -1402,7 +1459,7 @@ impl Overlay {
         }
 
         match vk {
-            VK_RETURN => return Act::Copy,
+            VK_RETURN => return self.done(),
             VK_C => self.start_pick(),
             VK_DELETE | VK_BACK => {
                 if let Some(i) = self.selected.take() {
@@ -2060,6 +2117,8 @@ mod tests {
             pick_used: false,
             sample: 1,
             toast: None,
+            instant: false,
+            pin: None,
         }
     }
 
@@ -2269,6 +2328,36 @@ mod tests {
     }
 
     /// A drag keeps both the pixel it started on and the one it ended on, either way round.
+    /// With "copy as soon as I select", picking an area copies it at once; without, it stays open.
+    #[test]
+    fn instant_copy_copies_on_select() {
+        for instant in [true, false] {
+            let mut o = editor(blank(2400, 1500));
+            o.region = None;
+            o.instant = instant;
+            o.on_down(100, 100, false);
+            let act = o.on_up(600, 400);
+            assert_eq!(matches!(act, Act::Copy), instant, "drag, instant={instant}");
+            assert!(o.region.is_some());
+
+            let mut o = editor(blank(2400, 1500));
+            o.region = None;
+            o.instant = instant;
+            assert_eq!(matches!(o.on_key(VK_F, false), Act::Copy), instant, "F, instant={instant}");
+        }
+    }
+
+    /// Drawing on a pin: Enter and double-click put it back on the pin instead of copying.
+    #[test]
+    fn pin_edit_finishes_back_on_the_pin() {
+        let mut o = editor(blank(2400, 1500));
+        assert!(matches!(o.on_key(VK_RETURN, false), Act::Copy));
+        o.pin = Some(42);
+        assert!(matches!(o.on_key(VK_RETURN, false), Act::Pin));
+        o.tool = Tool::Select;
+        assert!(matches!(o.on_down(1000, 700, true), Act::Pin));
+    }
+
     #[test]
     fn drag_includes_both_end_pixels() {
         let down = IRect::pixels(10, 20, 14, 23);

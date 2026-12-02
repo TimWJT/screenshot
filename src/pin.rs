@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -23,16 +24,27 @@ struct Pin {
     grab: Option<POINT>,
     /// Scrolling not yet acted on: touchpads send many small steps per notch.
     wheel: i32,
+    /// The editor drawing on this pin, while it's open; the pin is hidden until it ends.
+    editing: Option<HANDLE>,
 }
 
 impl Drop for Pin {
     fn drop(&mut self) {
-        if let Some((dc, bmp, old)) = self.gdi.take() {
+        if let Some(h) = self.editing.take() {
             unsafe {
-                SelectObject(dc, old);
-                let _ = DeleteObject(bmp.into());
-                let _ = DeleteDC(dc);
+                let _ = CloseHandle(h);
             }
+        }
+        free_gdi(self.gdi.take());
+    }
+}
+
+fn free_gdi(gdi: Option<(HDC, HBITMAP, HGDIOBJ)>) {
+    if let Some((dc, bmp, old)) = gdi {
+        unsafe {
+            SelectObject(dc, old);
+            let _ = DeleteObject(bmp.into());
+            let _ = DeleteDC(dc);
         }
     }
 }
@@ -135,7 +147,7 @@ pub fn open(img: Image, x: i32, y: i32) {
         });
         let (w, h) = (img.w as i32 + BORDER * 2, img.h as i32 + BORDER * 2);
         let gdi = make_pin_gdi(&img);
-        let pin = Pin { img, gdi, zoom: 1.0, alpha: 255, grab: None, wheel: 0 };
+        let pin = Pin { img, gdi, zoom: 1.0, alpha: 255, grab: None, wheel: 0, editing: None };
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
             CLASS,
@@ -183,6 +195,65 @@ const CMD_ZOOM: usize = 3;
 const CMD_CLOSE: usize = 4;
 const CMD_CLOSE_ALL: usize = 5;
 const CMD_SAVE_AS: usize = 6;
+const CMD_EDIT: usize = 7;
+/// Checks whether the editor drawing on a pin has ended.
+const TIMER_EDIT: usize = 1;
+
+/// Hide the pin and open it in the editor, where it sits, to draw on. Finishing there puts the
+/// result back here (`replace`); however the editor ends, the pin comes back (`TIMER_EDIT`).
+unsafe fn start_edit(hwnd: HWND) {
+    let Some(img) = with_pin(hwnd, |p| p.editing.is_none().then(|| p.img.clone())).flatten() else { return };
+    let id = hwnd.0 as isize;
+    let path = crate::capture::pin_edit_path(id);
+    if img.write_raw(&path).is_err() {
+        crate::error_box(hwnd, "Could not open this pin to draw on. The temp folder may be full; try again.");
+        return;
+    }
+    let mut r = RECT::default();
+    let _ = GetWindowRect(hwnd, &mut r);
+    // Out of the way before the editor takes its screenshot, which it lays the image over.
+    let _ = ShowWindow(hwnd, SW_HIDE);
+    let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+    match crate::edit_pin(id, r.left + BORDER, r.top + BORDER) {
+        Some(h) => {
+            with_pin(hwnd, |p| p.editing = Some(h));
+            SetTimer(Some(hwnd), TIMER_EDIT, 200, None);
+        }
+        None => {
+            let _ = std::fs::remove_file(&path);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+}
+
+/// The editor has finished drawing on pin `id`: show `img` there instead, at (x, y), keeping
+/// its zoom and see-through level. Opens a new pin if that one has been closed since.
+pub fn replace(id: isize, img: Image, x: i32, y: i32) {
+    let hwnd = HWND(id as *mut _);
+    let (w, h) = (img.w, img.h);
+    let mut gdi = make_pin_gdi(&img);
+    let mut img = Some(img);
+    let Some(zoom) = with_pin(hwnd, |p| {
+        let gdi = gdi.take();
+        p.img = img.take().unwrap();
+        free_gdi(std::mem::replace(&mut p.gdi, gdi));
+        p.zoom
+    }) else {
+        free_gdi(gdi);
+        if let Some(img) = img {
+            open(img, x, y);
+        }
+        return;
+    };
+    unsafe {
+        let pw = (w as f32 * zoom).round() as i32 + BORDER * 2;
+        let ph = (h as f32 * zoom).round() as i32 + BORDER * 2;
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x - BORDER, y - BORDER, pw, ph, SWP_NOACTIVATE);
+        let _ = InvalidateRect(Some(hwnd), None, false);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        crate::util::force_foreground(hwnd);
+    }
+}
 
 unsafe fn command(hwnd: HWND, cmd: usize) {
     match cmd {
@@ -223,6 +294,7 @@ unsafe fn command(hwnd: HWND, cmd: usize) {
             let _ = DestroyWindow(hwnd);
         }
         CMD_CLOSE_ALL => close_all(),
+        CMD_EDIT => start_edit(hwnd),
         _ => {}
     }
 }
@@ -352,6 +424,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 VK_S if ctrl && GetKeyState(VK_SHIFT.0 as i32) < 0 => command(hwnd, CMD_SAVE_AS),
                 VK_S if ctrl => command(hwnd, CMD_SAVE),
                 VK_0 if ctrl => command(hwnd, CMD_ZOOM),
+                VK_E if !ctrl => command(hwnd, CMD_EDIT),
                 _ => {}
             }
             LRESULT(0)
@@ -362,6 +435,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let t = wide(text);
                 let _ = AppendMenuW(menu, MF_STRING, id, crate::util::pcwstr(&t));
             };
+            item(CMD_EDIT, "Draw on it\tE");
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             item(CMD_COPY, "Copy\tCtrl+C");
             item(CMD_SAVE, "Save\tCtrl+S");
             item(CMD_SAVE_AS, "Save as…\tCtrl+Shift+S");
@@ -376,6 +451,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, c.x, c.y, None, hwnd, None);
             let _ = DestroyMenu(menu);
             command(hwnd, cmd.0 as usize);
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_EDIT => {
+            // The editor has ended (finished, cancelled, or never got going): bring the pin back.
+            let ended = with_pin(hwnd, |p| match p.editing {
+                Some(h) if WaitForSingleObject(h, 0) != WAIT_TIMEOUT => {
+                    let _ = CloseHandle(h);
+                    p.editing = None;
+                    true
+                }
+                _ => false,
+            });
+            if ended != Some(false) {
+                let _ = KillTimer(Some(hwnd), TIMER_EDIT);
+                let _ = std::fs::remove_file(crate::capture::pin_edit_path(hwnd.0 as isize));
+                if !IsWindowVisible(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                }
+            }
             LRESULT(0)
         }
         // A pinned image keeps its pixel size when dragged across monitors.

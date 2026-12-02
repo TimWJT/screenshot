@@ -29,6 +29,8 @@ Press **Alt+F1** or **Print Screen**, or left-click the tray icon. The screen fr
 - Draw on it with the toolbar that appears under the selection.
 - Press **Enter** to copy it and close. Paste it into anything.
 
+Prefer the Snipping Tool way? Turn on **Copy as soon as I select** in Settings: letting go of the mouse copies the area straight away, and clicking the "Screenshot copied" notification opens it to draw on or save. Hold `Ctrl` while letting go to get the editor instead.
+
 Running `screenshot.exe` also starts a capture, and puts the app in the tray if it wasn't there already.
 
 ## What it does
@@ -42,7 +44,7 @@ Running `screenshot.exe` also starts a capture, and puts the app in the tray if 
 | **Edit** | Move, recolour, resize or delete anything you drew with the select tool. Undo and redo everything. |
 | **Copy** | `Enter`, `Ctrl`+`C` or double-click. A notification says it's on the clipboard. |
 | **Save** | `Ctrl`+`S` saves a PNG straight to `Pictures\Screenshots` and closes; click the notification to see it in its folder. `Ctrl`+`Shift`+`S` picks a name, folder, or JPEG. Optionally every copied screenshot is also saved there automatically. |
-| **Pin** | `Ctrl`+`P` leaves the screenshot floating on top of everything. Drag it around, scroll to zoom, `Ctrl`+scroll for transparency, double-click or `Esc` to close. Pins close when you exit the tray app. |
+| **Pin** | `Ctrl`+`P` leaves the screenshot floating on top of everything, even when you click into another app. Pin as many as you like. Drag it around, scroll to zoom, `Ctrl`+scroll for transparency, double-click or `Esc` to close. Press `E` (or right-click → *Draw on it*) to draw on it where it is; `Enter` puts it back on the pin, `Esc` leaves it as it was. Pins close when you exit the tray app. |
 | **Delay** | Tray menu → *Capture after a delay* gives a 3, 5 or 10 second countdown, for menus and tooltips that close when you press a key. |
 | **Pick a colour** | Hold `C` to bring up the magnifier, then click a pixel to copy its hex code. Scroll while holding `C` to average a bigger square of pixels (3×3 up to 15×15), handy for noisy or anti-aliased spots. A "Copied #RRGGBB" label shows by the cursor, and you can click again to pick more. A quick tap of `C` copies whatever is under the cursor; before selecting, a tap also closes the screenshot. |
 | **Multi-monitor and high DPI** | Captures every monitor at full resolution. Toolbar and drawing sizes follow each monitor's scale. |
@@ -78,7 +80,7 @@ Once something is selected:
 | `Delete` | Delete the selected drawing |
 | hold `C` + click | Copy the clicked colour (scroll to average more pixels); tap `C` for the one under the cursor |
 | Arrow keys | Move the selection or the selected drawing (`Shift`: 10 px) |
-| `Enter` / `Ctrl`+`C` | Copy and close |
+| `Enter` / `Ctrl`+`C` | Copy and close (when drawing on a pin, `Enter` puts it back on the pin) |
 | `Ctrl`+`S` | Save to the screenshots folder and close |
 | `Ctrl`+`Shift`+`S` | Save as… |
 | `Ctrl`+`P` | Pin to screen |
@@ -98,6 +100,7 @@ Right-click the tray icon → **Settings…**
 - **Also save every copied screenshot to this folder**
 - **Copied image size**: copies come out at their real pixel size by default; pick 50% to 200% to paste them smaller or larger. Saved files are always the real size.
 - **Always show the magnifier**: off by default; hold `Shift` to see it.
+- **Copy as soon as I select**: off by default. Picking an area (drag, click a window, or `F`) copies it at once without the editor; click the notification to edit or save it. Hold `Ctrl` while letting go of the mouse to open the editor instead.
 - **Tell me when there's a new version**: on by default. Once a day the app checks GitHub for a newer release and shows a notification. Click it (or **Install update** in the tray menu) to download and install it; the app restarts on the new version. The installer is checked against the signature published with the release (ECDSA P-256, made with a key only the developer holds), and waits until any capture you're editing is closed. The portable exe opens the download page instead. Right-click the tray icon → **Check for updates** to check now.
 
 Settings are stored in `%APPDATA%\Screenshot\settings.ini`.

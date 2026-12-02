@@ -33,6 +33,8 @@ pub struct Config {
     pub copy_scale: u32,
     /// Show the magnifier while selecting without holding Shift.
     pub magnifier: bool,
+    /// Copy as soon as an area is picked, without the editor; the notification opens it to edit.
+    pub instant_copy: bool,
     /// The colour dialog's row of saved custom colours, 0xRRGGBB.
     pub custom_colors: [u32; 16],
 }
@@ -54,6 +56,7 @@ impl Default for Config {
             check_updates: true,
             copy_scale: 100,
             magnifier: false,
+            instant_copy: false,
             custom_colors: [0xffffff; 16],
         }
     }
@@ -140,6 +143,7 @@ fn parse(text: &str) -> Config {
             "check_updates" => c.check_updates = flag,
             "copy_scale" => c.copy_scale = num().filter(|n| COPY_SCALES.contains(n)).unwrap_or(c.copy_scale),
             "magnifier" => c.magnifier = flag,
+            "instant_copy" => c.instant_copy = flag,
             "custom_colors" => {
                 for (slot, hex) in c.custom_colors.iter_mut().zip(v.split(',')) {
                     *slot = u32::from_str_radix(hex.trim().trim_start_matches('#'), 16).ok().filter(|&n| n <= 0xffffff).unwrap_or(*slot);
@@ -160,7 +164,7 @@ fn parse(text: &str) -> Config {
 
 fn format(c: &Config) -> String {
     format!(
-        "hotkey_mods={}\nhotkey_vk={}\nprintscreen={}\nsave_dir={}\nautosave={}\ncolor=#{:06X}\nsize={}\nfill={}\ncheck_updates={}\ncopy_scale={}\nmagnifier={}\ncustom_colors={}\n",
+        "hotkey_mods={}\nhotkey_vk={}\nprintscreen={}\nsave_dir={}\nautosave={}\ncolor=#{:06X}\nsize={}\nfill={}\ncheck_updates={}\ncopy_scale={}\nmagnifier={}\ninstant_copy={}\ncustom_colors={}\n",
         c.hotkey_mods,
         c.hotkey_vk,
         c.printscreen as u8,
@@ -172,6 +176,7 @@ fn format(c: &Config) -> String {
         c.check_updates as u8,
         c.copy_scale,
         c.magnifier as u8,
+        c.instant_copy as u8,
         c.custom_colors.iter().map(|c| format!("#{c:06X}")).collect::<Vec<_>>().join(",")
     )
 }
@@ -298,6 +303,7 @@ const ID_LINK: i32 = 107;
 const ID_UPDATES: i32 = 108;
 const ID_SCALE: i32 = 109;
 const ID_MAGNIFIER: i32 = 110;
+const ID_INSTANT: i32 = 111;
 const ID_OK: i32 = 1;
 const ID_CANCEL: i32 = 2;
 
@@ -413,18 +419,19 @@ unsafe fn build(hwnd: HWND, style: WINDOW_STYLE) {
     child(w!("STATIC"), "Copied image size", 0, -1, 16, 251, 130, 20);
     let scale = child(w!("COMBOBOX"), "", CBS_DROPDOWNLIST as u32 | tab | WS_VSCROLL.0, ID_SCALE, 150, 248, 120, 200);
     let magnifier = child(w!("BUTTON"), "Always show the magnifier (otherwise hold Shift)", check, ID_MAGNIFIER, 16, 280, 400, 22);
+    let instant = child(w!("BUTTON"), "Copy as soon as I select (click the notification to edit)", check, ID_INSTANT, 16, 306, 410, 22);
     child(
         WC_LINK,
         &format!("Screenshot {} by Tim  ·  <a href=\"https://github.com/TimWJT/screenshot\">GitHub</a>", env!("CARGO_PKG_VERSION")),
         tab,
         ID_LINK,
         16,
-        326,
+        352,
         230,
         20,
     );
-    child(w!("BUTTON"), "Save", BS_DEFPUSHBUTTON as u32 | tab, ID_OK, 252, 320, 84, 28);
-    child(w!("BUTTON"), "Cancel", BS_PUSHBUTTON as u32 | tab, ID_CANCEL, 340, 320, 84, 28);
+    child(w!("BUTTON"), "Save", BS_DEFPUSHBUTTON as u32 | tab, ID_OK, 252, 346, 84, 28);
+    child(w!("BUTTON"), "Cancel", BS_PUSHBUTTON as u32 | tab, ID_CANCEL, 340, 346, 84, 28);
 
     let mut flags = 0;
     if cfg.hotkey_mods & MOD_SHIFT.0 != 0 {
@@ -445,6 +452,7 @@ unsafe fn build(hwnd: HWND, style: WINDOW_STYLE) {
     set(auto, cfg.autosave);
     set(updates, cfg.check_updates);
     set(magnifier, cfg.magnifier);
+    set(instant, cfg.instant_copy);
     for (i, pct) in COPY_SCALES.iter().enumerate() {
         let label = if *pct == 100 { "100% (actual size)".to_string() } else { format!("{pct}%") };
         let t = wide(&label);
@@ -454,8 +462,8 @@ unsafe fn build(hwnd: HWND, style: WINDOW_STYLE) {
         }
     }
 
-    // Size the window around a 440×362 client area and centre it on the primary monitor.
-    let mut r = RECT { left: 0, top: 0, right: px(440), bottom: px(362) };
+    // Size the window around a 440×388 client area and centre it on the primary monitor.
+    let mut r = RECT { left: 0, top: 0, right: px(440), bottom: px(388) };
     let _ = AdjustWindowRectExForDpi(&mut r, style, false, WINDOW_EX_STYLE::default(), dpi);
     let (w, h) = (r.right - r.left, r.bottom - r.top);
     let mut work = RECT::default();
@@ -532,6 +540,7 @@ unsafe fn apply(hwnd: HWND) -> bool {
     let auto = checked(hwnd, ID_AUTOSAVE);
     let updates = checked(hwnd, ID_UPDATES);
     let magnifier = checked(hwnd, ID_MAGNIFIER);
+    let instant = checked(hwnd, ID_INSTANT);
     let pick = SendMessageW(item(hwnd, ID_SCALE), CB_GETCURSEL, None, None).0;
     let scale = usize::try_from(pick).ok().and_then(|i| COPY_SCALES.get(i).copied());
     let saved = update(|c| {
@@ -542,6 +551,7 @@ unsafe fn apply(hwnd: HWND) -> bool {
         c.autosave = auto;
         c.check_updates = updates;
         c.magnifier = magnifier;
+        c.instant_copy = instant;
         if let Some(s) = scale {
             c.copy_scale = s;
         }
@@ -658,7 +668,7 @@ mod tests {
 
     #[test]
     fn settings_round_trip() {
-        let c = Config { hotkey_mods: MOD_CONTROL.0 | MOD_SHIFT.0, hotkey_vk: 0x53, printscreen: false, save_dir: r"D:\Shots = mine".into(), autosave: true, color: 0x00ff7f, size: 7.0, fill: true, check_updates: false, copy_scale: 150, magnifier: true, custom_colors: [0x123456; 16] };
+        let c = Config { hotkey_mods: MOD_CONTROL.0 | MOD_SHIFT.0, hotkey_vk: 0x53, printscreen: false, save_dir: r"D:\Shots = mine".into(), autosave: true, color: 0x00ff7f, size: 7.0, fill: true, check_updates: false, copy_scale: 150, magnifier: true, instant_copy: true, custom_colors: [0x123456; 16] };
         let back = parse(&format(&c));
         assert_eq!(format(&back), format(&c));
     }

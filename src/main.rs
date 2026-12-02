@@ -47,6 +47,7 @@ const COPYDATA_SAVED: usize = 0x5354;
 const COPYDATA_COPIED: usize = 0x5355;
 const COPYDATA_PIN: usize = 0x5356;
 const COPYDATA_COLOR: usize = 0x5357;
+const COPYDATA_REPIN: usize = 0x5358;
 
 const CMD_REGION: usize = 1;
 const CMD_FULL: usize = 2;
@@ -193,6 +194,20 @@ pub fn pin_image(img: capture::Image, x: i32, y: i32) {
     }
 }
 
+/// Put a pinned screenshot that was drawn on back on its pin (`id`, the pin's window in the
+/// tray app), at (x, y). Opens a new pin instead if that one is gone.
+pub fn repin_image(id: isize, img: capture::Image, x: i32, y: i32) {
+    let mut msg = Vec::with_capacity(24 + img.px.len());
+    msg.extend_from_slice(&(id as i64).to_le_bytes());
+    for v in [x, y, img.w as i32, img.h as i32] {
+        msg.extend_from_slice(&v.to_le_bytes());
+    }
+    msg.extend_from_slice(&img.px);
+    if !send_bytes_to_tray(COPYDATA_REPIN, &msg) {
+        pin::open(img, x, y);
+    }
+}
+
 /// The image `pin_image` sent, and where it goes.
 fn read_pin(bytes: &[u8]) -> Option<(capture::Image, i32, i32)> {
     let head: Vec<i32> = bytes.get(..16)?.chunks(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
@@ -215,6 +230,8 @@ struct Args {
     delay: u32,
     /// Internal, with `capture`: open the last copied screenshot to edit instead of capturing.
     edit: bool,
+    /// Internal, with `capture`: draw on the pinned screenshot with this window, at (x, y).
+    edit_pin: Option<(isize, i32, i32)>,
 }
 
 fn parse_args<I: IntoIterator<Item = String>>(it: I) -> Args {
@@ -232,6 +249,14 @@ fn parse_args<I: IntoIterator<Item = String>>(it: I) -> Args {
             "--quit" => a.quit = true,
             "--full" => a.full = true,
             "--edit" => a.edit = true,
+            "--edit-pin" => {
+                let mut num = || it.next().and_then(|n| n.parse::<i64>().ok());
+                if let (Some(id), Some(x), Some(y)) = (num(), num(), num()) {
+                    if let (Ok(x), Ok(y)) = (i32::try_from(x), i32::try_from(y)) {
+                        a.edit_pin = Some((id as isize, x, y));
+                    }
+                }
+            }
             "--settings" => a.settings = true,
             // Only take the next word if it's a number, so "--delay --full" keeps --full.
             "--delay" => a.delay = it.next_if(|n| n.parse::<u32>().is_ok()).and_then(|n| n.parse().ok()).unwrap_or(3),
@@ -327,8 +352,36 @@ fn edit_last_copy() {
     }
 }
 
+/// Draw on the pinned screenshot `pin`, whose image is already in `capture::pin_edit_path`,
+/// with its top-left at (x, y). Returns the editor's process, which the pin watches so it
+/// comes back however the editor ends. None when another capture is open.
+pub fn edit_pin(pin: isize, x: i32, y: i32) -> Option<HANDLE> {
+    if capture_busy() {
+        return None;
+    }
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+    let h = spawn_process(&["--capture".into(), "--edit-pin".into(), pin.to_string(), x.to_string(), y.to_string()])?;
+    LAST_LAUNCH.with(|t| t.set(Some(std::time::Instant::now())));
+    Some(h)
+}
+
 fn spawn_self(args: &[String]) -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
+    match spawn_process(args) {
+        Some(h) => {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+/// Start this exe again with `args`. The caller closes the process handle.
+fn spawn_process(args: &[String]) -> Option<HANDLE> {
+    let Ok(exe) = std::env::current_exe() else { return None };
     let mut cmd = wide(&format!("\"{}\" {}", exe.display(), args.join(" ")));
     // Without FORCEOFFFEEDBACK the pointer spins for seconds after starting a standby process,
     // because Windows waits for it to show a window, which it doesn't.
@@ -336,11 +389,11 @@ fn spawn_self(args: &[String]) -> bool {
     let mut pi = PROCESS_INFORMATION::default();
     unsafe {
         let ok = CreateProcessW(None, Some(windows::core::PWSTR(cmd.as_mut_ptr())), None, None, false, PROCESS_CREATION_FLAGS(0), None, None, &si, &mut pi).is_ok();
-        if ok {
-            let _ = CloseHandle(pi.hThread);
-            let _ = CloseHandle(pi.hProcess);
+        if !ok {
+            return None;
         }
-        ok
+        let _ = CloseHandle(pi.hThread);
+        Some(pi.hProcess)
     }
 }
 
@@ -417,11 +470,13 @@ pub fn check_exit() {
     }
 }
 
-fn capture_main(full: bool, edit: bool) {
+fn capture_main(full: bool, edit: bool, edit_pin: Option<(isize, i32, i32)>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
-    if edit {
+    if let Some((id, x, y)) = edit_pin {
+        run_edit_pin(id, x, y);
+    } else if edit {
         run_edit();
     } else {
         run_capture(full);
@@ -436,14 +491,26 @@ fn run_edit() {
         error_box(HWND::default(), "That screenshot is no longer available. Copy a new one and click its notification.");
         return;
     };
-    run_capture_with(false, Some(img));
+    run_capture_with(false, Some((img, None)), None);
+}
+
+/// Draw on a pinned screenshot: laid over the screen exactly where the pin was (the tray app
+/// hid it), already selected. Finishing puts the result back on the pin.
+fn run_edit_pin(id: isize, x: i32, y: i32) {
+    let path = capture::pin_edit_path(id);
+    let img = Image::read_raw(&path);
+    let _ = std::fs::remove_file(&path);
+    let Some(img) = img else { return };
+    run_capture_with(false, Some((img, Some((x, y)))), Some(id));
 }
 
 fn run_capture(full: bool) {
-    run_capture_with(full, None);
+    run_capture_with(full, None, None);
 }
 
-fn run_capture_with(full: bool, edit: Option<Image>) {
+/// `edit` is an earlier screenshot to lay over the screen and select: at a screen position,
+/// or centred under the mouse. `pin` is the pin it came from, if it did.
+fn run_capture_with(full: bool, edit: Option<(Image, Option<(i32, i32)>)>, pin: Option<isize>) {
     unsafe {
         // One editor at a time, even if two captures were started in quick succession.
         let Ok(busy) = CreateMutexW(None, false, w!("TimWJT.Screenshot.Overlay")) else { return };
@@ -458,15 +525,23 @@ fn run_capture_with(full: bool, edit: Option<Image>) {
         settings::load();
         match capture::grab_screen() {
             Some(mut shot) => {
-                let select = edit.map(|img| {
-                    let mut p = POINT::default();
-                    let _ = GetCursorPos(&mut p);
-                    shot.paste_centered(&img, p.x, p.y)
+                let fresh = edit.is_none();
+                let select = edit.map(|(img, at)| match at {
+                    Some((x, y)) => shot.paste_at(&img, x, y),
+                    None => {
+                        let mut p = POINT::default();
+                        let _ = GetCursorPos(&mut p);
+                        shot.paste_centered(&img, p.x, p.y)
+                    }
                 });
-                overlay::open(shot, full, select);
+                overlay::open(shot, full, select, pin);
                 if !overlay::is_open() {
                     dim::close();
                     error_box(HWND::default(), "Could not open the capture window. Try again; if it keeps failing, restart Screenshot.");
+                } else if full && fresh && settings::get().instant_copy {
+                    // The whole monitor is already picked, so with "copy as soon as I select"
+                    // there's nothing left to choose.
+                    overlay::copy_now();
                 }
             }
             None => {
@@ -1095,7 +1170,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     }
                 }
                 COPYDATA_COPIED if bytes.is_empty() => {
-                    tray_balloon("Screenshot copied", "Paste it anywhere with Ctrl+V.\nClick here to edit it.");
+                    tray_balloon("Screenshot copied", "Paste it anywhere with Ctrl+V.\nClick here to edit or save it.");
                     COPY_BALLOON.with(|c| c.set(true));
                 }
                 COPYDATA_COPIED => {
@@ -1109,6 +1184,13 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     Some((img, x, y)) => pin::open(img, x, y),
                     None => return LRESULT(0),
                 },
+                COPYDATA_REPIN => {
+                    let id = bytes.get(..8).map(|b| i64::from_le_bytes(b.try_into().unwrap()) as isize);
+                    match (id, read_pin(bytes.get(8..).unwrap_or_default())) {
+                        (Some(id), Some((img, x, y))) => pin::replace(id, img, x, y),
+                        _ => return LRESULT(0),
+                    }
+                }
                 _ => {}
             }
             LRESULT(1)
@@ -1162,7 +1244,7 @@ fn main() {
     if args.capture || args.standby.is_some() {
         match args.standby {
             Some((pid, ref tok)) => standby_main(pid, tok),
-            None => capture_main(args.full, args.edit),
+            None => capture_main(args.full, args.edit, args.edit_pin),
         }
         // Everything is saved by now. Exiting normally runs the Direct2D and Direct3D teardown,
         // which faults (0x87A) once the windows are gone, and Windows then spends seconds on a
