@@ -44,7 +44,7 @@ Running `screenshot.exe` also starts a capture, and puts the app in the tray if 
 | **Edit** | Move, recolour, resize or delete anything you drew with the select tool. Undo and redo everything. |
 | **Copy** | `Enter`, `Ctrl`+`C` or double-click. A notification says it's on the clipboard. |
 | **Save** | `Ctrl`+`S` saves a PNG straight to `Pictures\Screenshots` and closes; click the notification to see it in its folder. `Ctrl`+`Shift`+`S` picks a name, folder, or JPEG. Optionally every copied screenshot is also saved there automatically. |
-| **Pin** | `Ctrl`+`P` leaves the screenshot floating on top of everything, even when you click into another app. Pin as many as you like. Drag it around, scroll to zoom, `Ctrl`+scroll for transparency, double-click or `Esc` to close. Press `E` (or right-click → *Draw on it*) to draw on it where it is; `Enter` puts it back on the pin, `Esc` leaves it as it was. Pins close when you exit the tray app. |
+| **Pin** | `Ctrl`+`P` leaves the screenshot floating on top of everything, even when you click into another app (or press `Ctrl`+`V` before selecting to pin an image from the clipboard). Pin as many as you like. Drag it around, scroll to resize (`Shift`+scroll for finer control), `Alt`+scroll for transparency, `Alt`+double-click, middle-click, `Delete` or right-click → *Close* to close (customisable in Settings). Press `Tab` (or right-click → *Click-through*) to let clicks pass through to the app or game underneath (press `Tab` again before clicking off to undo); unlock it from the tray menu or by pressing your capture shortcut and right-clicking the pin. Press `E` (or right-click → *Draw on it*) to draw on it where it is; `Enter` puts it back on the pin, `Esc` leaves it as it was. Manage open pins individually from the tray menu. Pins close when you exit the tray app. |
 | **Delay** | Tray menu → *Capture after a delay* gives a 3, 5 or 10 second countdown, for menus and tooltips that close when you press a key. |
 | **Pick a colour** | Hold `C` to bring up the magnifier, then click a pixel to copy its hex code. Scroll while holding `C` to average a bigger square of pixels (3×3 up to 15×15), handy for noisy or anti-aliased spots. A "Copied #RRGGBB" label shows by the cursor, and you can click again to pick more. A quick tap of `C` copies whatever is under the cursor; before selecting, a tap also closes the screenshot. |
 | **Multi-monitor and high DPI** | Captures every monitor at full resolution. Toolbar and drawing sizes follow each monitor's scale. |
@@ -59,11 +59,12 @@ While selecting:
 | `Enter` / `Space` | Select the window under the mouse |
 | `F` | Select the whole monitor |
 | `Ctrl`+`A` | Select the monitor without the taskbar; again to include it |
+| `Ctrl`+`V` | Pin the image currently on the clipboard |
 | `C` | Copy the colour under the cursor |
 | hold `C` + click | Copy the clicked colour; scroll to average more pixels |
 | hold `Shift` | Show the magnifier |
 | Arrow keys | Move the cursor 1 px (`Shift`: 10 px) |
-| `Esc` / right-click | Cancel |
+| `Esc` / right-click | Cancel (or right-click a click-through pin to unlock it) |
 
 Once something is selected:
 
@@ -102,6 +103,8 @@ Right-click the tray icon → **Settings…**
 - **Always show the magnifier**: off by default; hold `Shift` to see it.
 - **Copy as soon as I select**: off by default. Picking an area (drag, click a window, or `F`) copies it at once without the editor; click the notification to edit or save it. Hold `Ctrl` while letting go of the mouse to open the editor instead.
 - **Tell me when there's a new version**: on by default. Once a day the app checks GitHub for a newer release and shows a notification. Click it (or **Install update** in the tray menu) to download and install it; the app restarts on the new version. The installer is checked against the signature published with the release (ECDSA P-256, made with a key only the developer holds), and waits until any capture you're editing is closed. The portable exe opens the download page instead. Right-click the tray icon → **Check for updates** to check now.
+- **Toolbar tab**: choose which drawing tools and action buttons appear on the capture toolbar (Ellipse is off by default).
+- **Pins tab**: choose how pinned screenshots close (`Alt`+double-click, middle-click, `Delete`, double-click, `Esc`, plus an optional custom close shortcut).
 
 Settings are stored in `%APPDATA%\Screenshot\settings.ini`.
 

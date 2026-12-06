@@ -146,6 +146,10 @@ enum Act {
     ColorDialog,
     /// Copy a colour's hex code; close too when it's true (a tap of C before a region is picked).
     CopyColor(u32, bool),
+    /// Pin whatever image is currently on the clipboard (Ctrl+V before selecting).
+    PinClipboard,
+    /// Take a click-through pin out of click-through mode (right-click on it before selecting).
+    UnlockPin(isize),
 }
 
 enum Item {
@@ -296,6 +300,8 @@ struct Overlay {
     hot: Option<Btn>,
     /// Show the magnifier without Shift held.
     magnifier: bool,
+    /// Bitmask of `settings::TB_*` buttons shown on the capture toolbar.
+    toolbar_items: u32,
     /// Scrolling not yet acted on: touchpads send many small steps per notch.
     wheel: i32,
     /// C is held: the magnifier shows, a click copies the colour and scrolling changes `sample`.
@@ -413,6 +419,7 @@ pub fn open(shot: Shot, full: bool, select: Option<(i32, i32, i32, i32)>, pin: O
             selected: None,
             hot: None,
             magnifier: cfg.magnifier,
+            toolbar_items: cfg.toolbar_items,
             wheel: 0,
             pick: false,
             pick_used: false,
@@ -582,6 +589,23 @@ fn run(act: Act) {
                 // The editor stays open, so say so right there rather than in a notification.
                 with(|o| o.show_toast(format!("Copied {hex}"), rgb));
             }
+        }
+        Act::PinClipboard => {
+            let Some((hwnd, mon, ox, oy)) = with(|o| Some((o.hwnd, o.monitor_at(o.mx, o.my).0, o.shot.x, o.shot.y))) else { return };
+            let Some(img) = gfx::paste_image(hwnd) else {
+                with(|o| o.show_toast("No image on clipboard".into(), 0x5f6368));
+                return;
+            };
+            let mx = ox + mon.l + (mon.w() - img.w as i32) / 2;
+            let my = oy + mon.t + (mon.h() - img.h as i32) / 2;
+            let x = mx.max(ox + mon.l);
+            let y = my.max(oy + mon.t);
+            close();
+            crate::pin_image(img, x, y);
+        }
+        Act::UnlockPin(id) => {
+            close();
+            crate::unlock_pin(id);
         }
     }
 }
@@ -813,9 +837,38 @@ impl Overlay {
         let s = self.scale();
         let (btn, pad, sep, gap) = (30.0 * s, 4.0 * s, 9.0 * s, 6.0 * s);
 
-        let mut main: Vec<Item> = Tool::ALL.iter().map(|&t| Item::Btn(Btn::Tool(t))).collect();
-        main.extend([Item::Sep, Item::Btn(Btn::Undo), Item::Btn(Btn::Redo), Item::Sep]);
-        main.extend([Item::Btn(Btn::Pin), Item::Btn(Btn::Save), Item::Btn(Btn::Copy), Item::Btn(Btn::Close)]);
+        let has = |bit: u32| self.toolbar_items & bit != 0;
+        let mut main: Vec<Item> = Tool::ALL
+            .iter()
+            .copied()
+            .filter(|&t| has(settings::tool_bit(t)))
+            .map(|t| Item::Btn(Btn::Tool(t)))
+            .collect();
+        if has(settings::TB_UNDO_REDO) {
+            if !main.is_empty() {
+                main.push(Item::Sep);
+            }
+            main.extend([Item::Btn(Btn::Undo), Item::Btn(Btn::Redo)]);
+        }
+        let actions: Vec<Item> = [
+            (settings::TB_PIN, Btn::Pin),
+            (settings::TB_SAVE, Btn::Save),
+            (settings::TB_COPY, Btn::Copy),
+            (settings::TB_CLOSE, Btn::Close),
+        ]
+        .into_iter()
+        .filter(|&(bit, _)| has(bit))
+        .map(|(_, b)| Item::Btn(b))
+        .collect();
+        if !actions.is_empty() {
+            if !main.is_empty() {
+                main.push(Item::Sep);
+            }
+            main.extend(actions);
+        }
+        if main.is_empty() {
+            return None;
+        }
 
         let mut rows = vec![main];
         if !matches!(self.tool, Tool::Select | Tool::Dropper) {
@@ -1175,14 +1228,25 @@ impl Overlay {
         let screen = self.screen();
         match &mut self.drag {
             Drag::None => {
+                let mut pin_changed = false;
+                let mut hover_changed = false;
                 if self.region.is_none() {
+                    let prev = self.hover;
                     self.update_hover();
+                    hover_changed = self.hover != prev;
+                    let cur_pin = crate::pin::click_through_pin_at(x + self.shot.x, y + self.shot.y)
+                        .map(|(h, _)| h.0 as isize)
+                        .unwrap_or(0);
+                    thread_local! {
+                        static LAST_HOVER_PIN: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+                    }
+                    pin_changed = LAST_HOVER_PIN.with(|p| p.replace(cur_pin) != cur_pin);
                 }
                 let hot = self.bar_hit(x, y).1;
                 // Nothing else on screen follows the mouse, and repainting every monitor on
                 // every move is slow on a desktop too big for the GPU.
                 let magnifier = (self.region.is_none() && self.magnifier) || shift || self.pick || self.tool == Tool::Dropper;
-                if hot == self.hot && !magnifier {
+                if hot == self.hot && !magnifier && !hover_changed && !pin_changed {
                     return;
                 }
                 self.hot = hot;
@@ -1315,7 +1379,12 @@ impl Overlay {
             return Act::None;
         }
         match self.region {
-            None => Act::Close,
+            None => {
+                if let Some((h, _)) = crate::pin::click_through_pin_at(self.mx + self.shot.x, self.my + self.shot.y) {
+                    return Act::UnlockPin(h.0 as isize);
+                }
+                Act::Close
+            }
             Some(_) if self.annots.is_empty() => {
                 // Back to picking a region.
                 self.region = None;
@@ -1434,6 +1503,7 @@ impl Overlay {
                     }
                 }
                 VK_A if ctrl => self.select_all(),
+                VK_V if ctrl => return Act::PinClipboard,
                 VK_C if !ctrl => self.start_pick(),
                 VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN => nudge_cursor(vk, if shift { 10 } else { 1 }),
                 _ => {}
@@ -1735,6 +1805,22 @@ impl Overlay {
         if (picking && self.magnifier) || shift || self.pick || dropper {
             self.magnifier(rt, &br, s);
         }
+        if self.region.is_none() && matches!(self.drag, Drag::None) {
+            if let Some((_, pr)) = crate::pin::click_through_pin_at(self.mx + self.shot.x, self.my + self.shot.y) {
+                let l = (pr.left - self.shot.x) as f32;
+                let t = (pr.top - self.shot.y) as f32;
+                let r = (pr.right - self.shot.x) as f32;
+                let b = (pr.bottom - self.shot.y) as f32;
+                set(ACCENT, 1.0);
+                gfx::with(|g| rt.DrawRectangle(&rf(l, t, r, b), &br, (2.0 * s).max(1.0), &g.dash));
+                let lh = 22.0 * s;
+                let mon = self.monitor_at(l as i32, t as i32).0;
+                let above = t - lh - 6.0 * s >= mon.t as f32;
+                let (lx, ly) = if above { (l, t - lh - 6.0 * s) } else { (l + 6.0 * s, t + 6.0 * s) };
+                self.label(rt, &br, "Right-click to unlock pin", lx, ly, s);
+            }
+        }
+
         if let Some((text, rgb, x, y)) = &self.toast {
             self.toast(rt, &br, text, *rgb, (*x, *y), s);
         }
@@ -2112,6 +2198,7 @@ mod tests {
             selected: None,
             hot: Some(Btn::Tool(Tool::Arrow)),
             magnifier: true,
+            toolbar_items: settings::TB_DEFAULT,
             wheel: 0,
             pick: false,
             pick_used: false,

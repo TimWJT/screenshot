@@ -7,7 +7,9 @@ What it keeps on your PC: your settings in `%APPDATA%\Screenshot\settings.ini`, 
 graphics preference that asks for the power-saving GPU (under
 `HKEY_CURRENT_USER\Software\Microsoft\DirectX\UserGpuPreferences`), a temporary copy of your
 most recently copied screenshot in `%TEMP%\Screenshot_last_copy.bin` (so clicking the "copied"
-notification can reopen it, removed when Screenshot exits), and, only if you turn on
+notification can reopen it, removed when Screenshot exits), a brief temporary file in
+`%TEMP%\Screenshot_pin_<id>.bin` while opening a pinned screenshot to draw on (removed as soon
+as the editor reads it or closes), and, only if you turn on
 "Start with Windows", an entry in the current user's Run key. To catch the Print Screen key it
 watches key presses while running, but it only acts on its own shortcuts and records nothing.
 

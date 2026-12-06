@@ -48,6 +48,7 @@ const COPYDATA_COPIED: usize = 0x5355;
 const COPYDATA_PIN: usize = 0x5356;
 const COPYDATA_COLOR: usize = 0x5357;
 const COPYDATA_REPIN: usize = 0x5358;
+const COPYDATA_UNLOCK_PIN: usize = 0x5359;
 
 const CMD_REGION: usize = 1;
 const CMD_FULL: usize = 2;
@@ -60,6 +61,8 @@ const CMD_SETTINGS: usize = 8;
 const CMD_EXIT: usize = 9;
 const CMD_CHECK_UPDATE: usize = 10;
 const CMD_UPDATE: usize = 11;
+const CMD_UNLOCK_ALL: usize = 12;
+const CMD_PIN_BASE: usize = 1000;
 
 static MAIN: AtomicIsize = AtomicIsize::new(0);
 /// The single-instance mutex, let go of just before running an update's installer.
@@ -156,6 +159,23 @@ pub fn notify_copied(saved: Option<&std::path::Path>) {
 /// Have the tray app say a colour's hex code is on the clipboard.
 pub fn notify_color(hex: &str) {
     send_to_tray(COPYDATA_COLOR, hex);
+}
+
+/// Tell the user how to get a click-through pin back.
+pub fn notify_click_through() {
+    let keys = shortcut_text();
+    let msg = if keys.is_empty() {
+        "Use the tray menu to unlock it."
+    } else {
+        &format!("Press {keys} and right-click the pin, or use the tray menu, to unlock it.")
+    };
+    tray_balloon("Pin is click-through", msg);
+}
+
+/// Take a click-through pin out of click-through mode (from the capture overlay).
+pub fn unlock_pin(id: isize) {
+    let msg = (id as i64).to_le_bytes();
+    let _ = send_bytes_to_tray(COPYDATA_UNLOCK_PIN, &msg);
 }
 
 /// Pass `text` to the running tray app. False when it isn't running.
@@ -1027,8 +1047,40 @@ fn tray_menu() {
         let _ = AppendMenuW(menu, MF_POPUP, delay.0 as usize, pcwstr(&t));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         add(menu, CMD_FOLDER, "Open screenshots folder");
-        if pin::any_open() {
-            add(menu, CMD_UNPIN, "Close all pinned screenshots");
+        let pins = pin::list();
+        if !pins.is_empty() || pin::any_open() {
+            let pins_menu = CreatePopupMenu().unwrap_or_default();
+            if pin::any_click_through() {
+                add(pins_menu, CMD_UNLOCK_ALL, "Unlock all click-through");
+            }
+            add(pins_menu, CMD_UNPIN, "Close all");
+            if !pins.is_empty() {
+                let _ = AppendMenuW(pins_menu, MF_SEPARATOR, 0, None);
+                for (i, p) in pins.iter().enumerate() {
+                    let sub = CreatePopupMenu().unwrap_or_default();
+                    let base = CMD_PIN_BASE + i * 4;
+                    let ct_flags = MF_STRING | if p.click_through { MF_CHECKED } else { MF_UNCHECKED };
+                    let t = wide("Click-through");
+                    let _ = AppendMenuW(sub, ct_flags, base, pcwstr(&t));
+                    add(sub, base + 1, "Bring to front");
+                    add(sub, base + 2, "Reset size && opacity");
+                    add(sub, base + 3, "Close");
+                    let label = if p.click_through {
+                        format!("Pin {} ({}×{}) — click-through", p.num, p.w, p.h)
+                    } else {
+                        format!("Pin {} ({}×{})", p.num, p.w, p.h)
+                    };
+                    let t = wide(&label);
+                    let _ = AppendMenuW(pins_menu, MF_POPUP, sub.0 as usize, pcwstr(&t));
+                }
+            }
+            let title = if pins.is_empty() {
+                "Pinned screenshots".to_string()
+            } else {
+                format!("Pinned screenshots ({})", pins.len())
+            };
+            let t = wide(&title);
+            let _ = AppendMenuW(menu, MF_POPUP, pins_menu.0 as usize, pcwstr(&t));
         }
         match UPDATE.with(|u| u.borrow().as_ref().map(|r| r.version.clone())) {
             Some(v) => add(menu, CMD_UPDATE, &format!("Install update ({v})…")),
@@ -1062,12 +1114,26 @@ fn tray_menu() {
                     ShellExecuteW(None, w!("open"), pcwstr(&d), None, None, SW_SHOWNORMAL);
                 }
             }
+            CMD_UNLOCK_ALL => pin::unlock_all(),
             CMD_UNPIN => pin::close_all(),
             CMD_SETTINGS => settings::show(),
             CMD_CHECK_UPDATE => update::check(hwnd, WM_UPDATE, true),
             CMD_UPDATE => offer_update(),
             CMD_EXIT => {
                 let _ = DestroyWindow(hwnd);
+            }
+            id if id >= CMD_PIN_BASE => {
+                let idx = (id - CMD_PIN_BASE) / 4;
+                let act = (id - CMD_PIN_BASE) % 4;
+                if let Some(p) = pins.get(idx) {
+                    match act {
+                        0 => pin::set_click_through(p.hwnd, !p.click_through),
+                        1 => pin::bring_to_front(p.hwnd),
+                        2 => pin::reset_view(p.hwnd),
+                        3 => pin::close_one(p.hwnd),
+                        _ => {}
+                    }
+                }
             }
             _ => {}
         }
@@ -1191,6 +1257,11 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         _ => return LRESULT(0),
                     }
                 }
+                COPYDATA_UNLOCK_PIN => {
+                    let Some(b) = bytes.get(..8) else { return LRESULT(0) };
+                    let id = i64::from_le_bytes(b.try_into().unwrap()) as isize;
+                    pin::set_click_through(HWND(id as *mut _), false);
+                }
                 _ => {}
             }
             LRESULT(1)
@@ -1264,7 +1335,7 @@ fn main() {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let icc = INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_HOTKEY_CLASS | ICC_LINK_CLASS | ICC_STANDARD_CLASSES,
+            dwICC: ICC_HOTKEY_CLASS | ICC_LINK_CLASS | ICC_STANDARD_CLASSES | ICC_TAB_CLASSES,
         };
         let _ = InitCommonControlsEx(&icc);
     }
@@ -1330,7 +1401,7 @@ fn main() {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             if let Some(dlg) = settings::window() {
-                if IsDialogMessageW(dlg, &msg).as_bool() {
+                if settings::page_key(&msg) || IsDialogMessageW(dlg, &msg).as_bool() {
                     continue;
                 }
             }

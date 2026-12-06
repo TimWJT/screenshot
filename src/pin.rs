@@ -7,6 +7,7 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Threading::WaitForSingleObject;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -15,17 +16,32 @@ use crate::util::{colorref, hinstance, timestamp_name, wide, x_lparam, y_lparam}
 use crate::{dialogs, gfx, settings};
 
 struct Pin {
+    num: u32,
     img: Image,
     /// Cached GDI DIB section for fast repaints without re-uploading from RAM each frame.
     gdi: Option<(HDC, HBITMAP, HGDIOBJ)>,
     zoom: f32,
     alpha: u8,
+    click_through: bool,
+    /// True after enabling click-through while the pin still has focus (Tab undoes it until click-off).
+    ct_pending: bool,
+    /// Short on-pin feedback pill ("Click-through · Tab to undo", "Unlocked").
+    badge: Option<String>,
     /// Cursor offset inside the window while dragging.
     grab: Option<POINT>,
     /// Scrolling not yet acted on: touchpads send many small steps per notch.
     wheel: i32,
     /// The editor drawing on this pin, while it's open; the pin is hidden until it ends.
     editing: Option<HANDLE>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PinInfo {
+    pub hwnd: HWND,
+    pub num: u32,
+    pub w: u32,
+    pub h: u32,
+    pub click_through: bool,
 }
 
 impl Drop for Pin {
@@ -82,6 +98,7 @@ fn make_pin_gdi(img: &Image) -> Option<(HDC, HBITMAP, HGDIOBJ)> {
 
 thread_local! {
     static PINS: RefCell<HashMap<isize, Pin>> = RefCell::new(HashMap::new());
+    static NEXT_NUM: std::cell::Cell<u32> = const { std::cell::Cell::new(1) };
 }
 
 fn with_pin<R>(hwnd: HWND, f: impl FnOnce(&mut Pin) -> R) -> Option<R> {
@@ -130,6 +147,136 @@ pub fn close_all() {
     }
 }
 
+pub fn list() -> Vec<PinInfo> {
+    let mut out: Vec<PinInfo> = PINS.with(|ps| {
+        ps.borrow()
+            .iter()
+            .map(|(&id, p)| PinInfo {
+                hwnd: HWND(id as *mut _),
+                num: p.num,
+                w: p.img.w,
+                h: p.img.h,
+                click_through: p.click_through,
+            })
+            .collect()
+    });
+    out.sort_by_key(|p| p.num);
+    out
+}
+
+pub fn any_click_through() -> bool {
+    PINS.with(|ps| ps.borrow().values().any(|p| p.click_through))
+}
+
+pub fn set_click_through(hwnd: HWND, on: bool) {
+    let focused = unsafe { GetFocus() == hwnd || GetForegroundWindow() == hwnd };
+    let changed = with_pin(hwnd, |p| {
+        if p.click_through == on {
+            return false;
+        }
+        p.click_through = on;
+        if on {
+            p.grab = None;
+            p.ct_pending = focused;
+            p.badge = Some(if focused { "Click-through · Tab to undo".into() } else { "Click-through".into() });
+        } else {
+            p.ct_pending = false;
+            p.badge = Some("Unlocked".into());
+        }
+        true
+    });
+    if changed != Some(true) {
+        return;
+    }
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let bits = WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0;
+        let next = if on { ex | bits } else { ex & !bits };
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next as isize);
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        if on {
+            let _ = ReleaseCapture();
+            if focused {
+                let _ = KillTimer(Some(hwnd), TIMER_BADGE);
+            } else {
+                SetTimer(Some(hwnd), TIMER_BADGE, 1400, None);
+                crate::notify_click_through();
+            }
+        } else {
+            SetTimer(Some(hwnd), TIMER_BADGE, 800, None);
+            crate::util::force_foreground(hwnd);
+        }
+        let _ = InvalidateRect(Some(hwnd), None, false);
+        let _ = UpdateWindow(hwnd);
+    }
+}
+
+pub fn unlock_all() {
+    let locked: Vec<HWND> = PINS.with(|ps| {
+        ps.borrow()
+            .iter()
+            .filter(|(_, p)| p.click_through)
+            .map(|(&id, _)| HWND(id as *mut _))
+            .collect()
+    });
+    for h in locked {
+        set_click_through(h, false);
+    }
+}
+
+pub fn bring_to_front(hwnd: HWND) {
+    if with_pin(hwnd, |_| ()).is_none() {
+        return;
+    }
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        crate::util::force_foreground(hwnd);
+    }
+}
+
+pub fn reset_view(hwnd: HWND) {
+    if let Some((w, h)) = with_pin(hwnd, |p| {
+        p.zoom = 1.0;
+        p.alpha = 255;
+        (p.img.w, p.img.h)
+    }) {
+        unsafe {
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+            resize(hwnd, w, h, 1.0, None);
+        }
+    }
+}
+
+pub fn close_one(hwnd: HWND) {
+    if with_pin(hwnd, |_| ()).is_none() {
+        return;
+    }
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// Topmost visible click-through pin covering screen point `(sx, sy)`, across all processes.
+pub fn click_through_pin_at(sx: i32, sy: i32) -> Option<(HWND, RECT)> {
+    unsafe {
+        let mut after: Option<HWND> = None;
+        while let Ok(h) = FindWindowExW(None, after, CLASS, None) {
+            if IsWindowVisible(h).as_bool() {
+                let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+                if ex & WS_EX_TRANSPARENT.0 != 0 {
+                    let mut r = RECT::default();
+                    if GetWindowRect(h, &mut r).is_ok() && sx >= r.left && sx < r.right && sy >= r.top && sy < r.bottom {
+                        return Some((h, r));
+                    }
+                }
+            }
+            after = Some(h);
+        }
+    }
+    None
+}
+
 pub fn open(img: Image, x: i32, y: i32) {
     unsafe {
         static REGISTERED: std::sync::Once = std::sync::Once::new();
@@ -147,7 +294,12 @@ pub fn open(img: Image, x: i32, y: i32) {
         });
         let (w, h) = (img.w as i32 + BORDER * 2, img.h as i32 + BORDER * 2);
         let gdi = make_pin_gdi(&img);
-        let pin = Pin { img, gdi, zoom: 1.0, alpha: 255, grab: None, wheel: 0, editing: None };
+        let num = NEXT_NUM.with(|n| {
+            let v = n.get();
+            n.set(v + 1);
+            v
+        });
+        let pin = Pin { num, img, gdi, zoom: 1.0, alpha: 255, click_through: false, ct_pending: false, badge: None, grab: None, wheel: 0, editing: None };
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
             CLASS,
@@ -185,8 +337,9 @@ unsafe fn resize(hwnd: HWND, img_w: u32, img_h: u32, zoom: f32, anchor: Option<P
         }
         None => (r.left, r.top),
     };
-    let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
     let _ = InvalidateRect(Some(hwnd), None, false);
+    let _ = UpdateWindow(hwnd);
 }
 
 const CMD_COPY: usize = 1;
@@ -196,8 +349,50 @@ const CMD_CLOSE: usize = 4;
 const CMD_CLOSE_ALL: usize = 5;
 const CMD_SAVE_AS: usize = 6;
 const CMD_EDIT: usize = 7;
+const CMD_CLICK_THROUGH: usize = 8;
 /// Checks whether the editor drawing on a pin has ended.
 const TIMER_EDIT: usize = 1;
+/// Hides the short on-pin feedback pill ("Click-through", "Unlocked").
+const TIMER_BADGE: usize = 2;
+
+unsafe fn draw_badge(hwnd: HWND, dc: HDC, cw: i32, ch: i32, text: &str, accent: u32) {
+    let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+    let px = |v: i32| v * dpi / 96;
+    let mut t = wide(text);
+    let len = (t.len() - 1) as i32;
+    let font = CreateFontW(-px(13), 0, 0, 0, FW_SEMIBOLD.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH.0 as u32, w!("Segoe UI"));
+    let old_font = if !font.is_invalid() { Some(SelectObject(dc, font.into())) } else { None };
+    let mut tr = RECT::default();
+    DrawTextW(dc, &mut t[..len as usize], &mut tr, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+    let pad_x = px(10);
+    let pad_y = px(5);
+    let bw = (tr.right - tr.left + pad_x * 2).min((cw - px(8)).max(px(20)));
+    let bh = (tr.bottom - tr.top + pad_y * 2).min((ch - px(8)).max(px(16)));
+    let bx = (cw - bw) / 2;
+    let by = ((ch - bh) / 2).clamp(px(4), px(12));
+    let rad = px(8);
+
+    let bg = CreateSolidBrush(colorref(0x202124));
+    let pen = CreatePen(PS_SOLID, 1, colorref(accent));
+    let old_br = SelectObject(dc, bg.into());
+    let old_pen = SelectObject(dc, pen.into());
+    let _ = RoundRect(dc, bx, by, bx + bw, by + bh, rad, rad);
+    SelectObject(dc, old_br);
+    SelectObject(dc, old_pen);
+    let _ = DeleteObject(bg.into());
+    let _ = DeleteObject(pen.into());
+
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, colorref(0xffffff));
+    let inset = px(4);
+    let mut box_r = RECT { left: bx + inset, top: by, right: bx + bw - inset, bottom: by + bh };
+    DrawTextW(dc, &mut t[..len as usize], &mut box_r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+    if let Some(old) = old_font {
+        SelectObject(dc, old);
+        let _ = DeleteObject(font.into());
+    }
+}
 
 /// Hide the pin and open it in the editor, where it sits, to draw on. Finishing there puts the
 /// result back here (`replace`); however the editor ends, the pin comes back (`TIMER_EDIT`).
@@ -295,7 +490,33 @@ unsafe fn command(hwnd: HWND, cmd: usize) {
         }
         CMD_CLOSE_ALL => close_all(),
         CMD_EDIT => start_edit(hwnd),
+        CMD_CLICK_THROUGH => {
+            let on = with_pin(hwnd, |p| !p.click_through).unwrap_or(false);
+            set_click_through(hwnd, on);
+        }
         _ => {}
+    }
+}
+
+unsafe fn matches_custom_close(cfg: &settings::Config, vk: u32, ctrl: bool, alt: bool, shift: bool) -> bool {
+    if cfg.pin_close_vk == 0 || vk != cfg.pin_close_vk {
+        return false;
+    }
+    let want_ctrl = cfg.pin_close_mods & MOD_CONTROL.0 != 0;
+    let want_alt = cfg.pin_close_mods & MOD_ALT.0 != 0;
+    let want_shift = cfg.pin_close_mods & MOD_SHIFT.0 != 0;
+    ctrl == want_ctrl && alt == want_alt && shift == want_shift
+}
+
+fn close_hint(cfg: &settings::Config) -> String {
+    if cfg.pin_close_vk != 0 {
+        format!("Close\t{}", settings::hotkey_name(cfg.pin_close_mods, cfg.pin_close_vk))
+    } else if cfg.pin_close_delete {
+        "Close\tDel".into()
+    } else if cfg.pin_close_esc {
+        "Close\tEsc".into()
+    } else {
+        "Close".into()
     }
 }
 
@@ -308,13 +529,45 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             with_pin(hwnd, |p| {
                 let mut rc = RECT::default();
                 let _ = GetClientRect(hwnd, &mut rc);
-                let border = CreateSolidBrush(colorref(crate::overlay::ACCENT));
-                FillRect(dc, &rc, border);
+                let (cw, ch) = (rc.right, rc.bottom);
+                if cw <= 0 || ch <= 0 {
+                    return;
+                }
+                let (dw, dh) = (cw - BORDER * 2, ch - BORDER * 2);
+                let border_col = if p.ct_pending {
+                    0xfb8c00
+                } else if p.click_through {
+                    0x404040
+                } else {
+                    crate::overlay::ACCENT
+                };
+
+                // Double-buffer so the border fill and scaled image land on screen in one atomic blit
+                // (prevents 1-frame border flashes and stale-pixel glitches while scroll-resizing).
+                let mem_dc = CreateCompatibleDC(Some(dc));
+                let mem_bmp = if !mem_dc.is_invalid() { CreateCompatibleBitmap(dc, cw, ch) } else { HBITMAP::default() };
+                let (target, buffered) = if !mem_dc.is_invalid() && !mem_bmp.is_invalid() {
+                    let old = SelectObject(mem_dc, mem_bmp.into());
+                    (mem_dc, Some(old))
+                } else {
+                    (dc, None)
+                };
+
+                let border = CreateSolidBrush(colorref(border_col));
+                FillRect(target, &rc, border);
                 let _ = DeleteObject(border.into());
-                let (dw, dh) = (rc.right - BORDER * 2, rc.bottom - BORDER * 2);
-                SetStretchBltMode(dc, if p.zoom < 1.0 { HALFTONE } else { COLORONCOLOR });
+
+                // Smooth only when shrinking: zoomed in, every pixel stays a sharp square, so
+                // zooming to inspect detail works and big pins redraw quickly.
+                if dw < p.img.w as i32 || dh < p.img.h as i32 {
+                    SetStretchBltMode(target, HALFTONE);
+                    let _ = SetBrushOrgEx(target, 0, 0, None);
+                } else {
+                    SetStretchBltMode(target, COLORONCOLOR);
+                }
+
                 if let Some((src_dc, _, _)) = p.gdi {
-                    let _ = StretchBlt(dc, BORDER, BORDER, dw, dh, Some(src_dc), 0, 0, p.img.w as i32, p.img.h as i32, SRCCOPY);
+                    let _ = StretchBlt(target, BORDER, BORDER, dw, dh, Some(src_dc), 0, 0, p.img.w as i32, p.img.h as i32, SRCCOPY);
                 } else {
                     let bi = BITMAPINFO {
                         bmiHeader: BITMAPINFOHEADER {
@@ -329,7 +582,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         ..Default::default()
                     };
                     StretchDIBits(
-                        dc,
+                        target,
                         BORDER,
                         BORDER,
                         dw,
@@ -343,6 +596,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         DIB_RGB_COLORS,
                         SRCCOPY,
                     );
+                }
+
+                if let Some(text) = &p.badge {
+                    let pill_accent = if p.click_through { 0xfb8c00 } else { crate::overlay::ACCENT };
+                    draw_badge(hwnd, target, cw, ch, text, pill_accent);
+                }
+
+                if let Some(old) = buffered {
+                    let _ = BitBlt(dc, 0, 0, cw, ch, Some(mem_dc), 0, 0, SRCCOPY);
+                    SelectObject(mem_dc, old);
+                    let _ = DeleteObject(mem_bmp.into());
+                    let _ = DeleteDC(mem_dc);
+                } else if !mem_dc.is_invalid() {
+                    let _ = DeleteDC(mem_dc);
                 }
             });
             let _ = EndPaint(hwnd, &ps);
@@ -377,12 +644,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
-            let _ = DestroyWindow(hwnd);
+            let alt = GetKeyState(VK_MENU.0 as i32) < 0;
+            let cfg = settings::get();
+            if (alt && cfg.pin_close_alt_dblclick) || (!alt && cfg.pin_close_dblclick) {
+                command(hwnd, CMD_CLOSE);
+            }
+            LRESULT(0)
+        }
+        WM_MBUTTONUP => {
+            if settings::get().pin_close_middle {
+                command(hwnd, CMD_CLOSE);
+            }
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
             let delta = ((wp.0 >> 16) & 0xffff) as u16 as i16;
-            let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+            let alt = GetKeyState(VK_MENU.0 as i32) < 0;
+            let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
             let action = with_pin(hwnd, |p| {
                 // One step per full notch (120), however finely the device reports it.
                 p.wheel += delta as i32;
@@ -391,13 +669,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     return None;
                 }
                 p.wheel -= steps * WHEEL_DELTA as i32;
-                if ctrl {
+                if alt {
                     let a = p.alpha as i32 + steps * 25;
                     p.alpha = a.clamp(40, 255) as u8;
                     Some((Some(p.alpha), None))
                 } else {
                     let old = p.zoom;
-                    p.zoom = (p.zoom * 1.1f32.powi(steps)).clamp(0.1, 8.0);
+                    let step = if shift { 1.03f32 } else { 1.1f32 };
+                    p.zoom = (p.zoom * step.powi(steps)).clamp(0.1, 8.0);
                     if (p.zoom - 1.0).abs() < 0.04 {
                         p.zoom = 1.0;
                     }
@@ -416,33 +695,65 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             LRESULT(0)
         }
-        WM_KEYDOWN => {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
             let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+            let alt = GetKeyState(VK_MENU.0 as i32) < 0;
+            let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+            let cfg = settings::get();
+            let vk = wp.0 as u32;
+            if matches_custom_close(&cfg, vk, ctrl, alt, shift) {
+                command(hwnd, CMD_CLOSE);
+                return LRESULT(0);
+            }
+            if msg == WM_SYSKEYDOWN {
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
             match VIRTUAL_KEY(wp.0 as u16) {
-                VK_ESCAPE => command(hwnd, CMD_CLOSE),
+                VK_ESCAPE if cfg.pin_close_esc => command(hwnd, CMD_CLOSE),
+                VK_DELETE if cfg.pin_close_delete => command(hwnd, CMD_CLOSE),
+                VK_TAB if !ctrl && !alt => command(hwnd, CMD_CLICK_THROUGH),
                 VK_C if ctrl => command(hwnd, CMD_COPY),
-                VK_S if ctrl && GetKeyState(VK_SHIFT.0 as i32) < 0 => command(hwnd, CMD_SAVE_AS),
+                VK_S if ctrl && shift => command(hwnd, CMD_SAVE_AS),
                 VK_S if ctrl => command(hwnd, CMD_SAVE),
                 VK_0 if ctrl => command(hwnd, CMD_ZOOM),
-                VK_E if !ctrl => command(hwnd, CMD_EDIT),
+                VK_E if !ctrl && !alt => command(hwnd, CMD_EDIT),
                 _ => {}
             }
             LRESULT(0)
         }
+        WM_KILLFOCUS => {
+            let confirmed = with_pin(hwnd, |p| {
+                if p.ct_pending {
+                    p.ct_pending = false;
+                    p.badge = None;
+                    return true;
+                }
+                false
+            });
+            if confirmed == Some(true) {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                let _ = UpdateWindow(hwnd);
+                crate::notify_click_through();
+            }
+            LRESULT(0)
+        }
+        WM_SYSCHAR => LRESULT(0),
         WM_CONTEXTMENU => {
+            let cfg = settings::get();
             let menu = CreatePopupMenu().unwrap_or_default();
             let item = |id: usize, text: &str| {
                 let t = wide(text);
                 let _ = AppendMenuW(menu, MF_STRING, id, crate::util::pcwstr(&t));
             };
             item(CMD_EDIT, "Draw on it\tE");
+            item(CMD_CLICK_THROUGH, "Click-through\tTab");
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             item(CMD_COPY, "Copy\tCtrl+C");
             item(CMD_SAVE, "Save\tCtrl+S");
             item(CMD_SAVE_AS, "Save as…\tCtrl+Shift+S");
             item(CMD_ZOOM, "Actual size\tCtrl+0");
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            item(CMD_CLOSE, "Close\tEsc");
+            item(CMD_CLOSE, &close_hint(&cfg));
             if count_all() > 1 {
                 item(CMD_CLOSE_ALL, "Close all pins");
             }
@@ -451,6 +762,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, c.x, c.y, None, hwnd, None);
             let _ = DestroyMenu(menu);
             command(hwnd, cmd.0 as usize);
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_BADGE => {
+            let _ = KillTimer(Some(hwnd), TIMER_BADGE);
+            with_pin(hwnd, |p| {
+                if !p.ct_pending {
+                    p.badge = None;
+                }
+            });
+            let _ = InvalidateRect(Some(hwnd), None, false);
             LRESULT(0)
         }
         WM_TIMER if wp.0 == TIMER_EDIT => {
@@ -475,7 +796,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         // A pinned image keeps its pixel size when dragged across monitors.
         WM_DPICHANGED => LRESULT(0),
         WM_NCDESTROY => {
-            PINS.with(|ps| ps.borrow_mut().remove(&(hwnd.0 as isize)));
+            PINS.with(|ps| {
+                let mut map = ps.borrow_mut();
+                map.remove(&(hwnd.0 as isize));
+                if map.is_empty() {
+                    NEXT_NUM.with(|n| n.set(1));
+                }
+            });
             crate::check_exit();
             LRESULT(0)
         }

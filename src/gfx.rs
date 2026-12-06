@@ -10,12 +10,12 @@ use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_RGB};
+use windows::Win32::Graphics::Gdi::{GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP};
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::*;
-use windows::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
+use windows::Win32::System::Ole::{CF_BITMAP, CF_DIB, CF_DIBV5, CF_UNICODETEXT};
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::capture::Image;
@@ -369,5 +369,168 @@ pub fn paste_text(owner: HWND) -> Option<String> {
         })();
         let _ = CloseClipboard();
         out
+    }
+}
+
+/// Largest clipboard image `paste_image` takes, in bytes of pixels (as `capture::MAX_RAW_BYTES`):
+/// beyond that the allocation could fail, and with `panic = "abort"` that closes the window.
+const MAX_PASTE_BYTES: u64 = 256 << 20;
+
+/// Read an image from the clipboard, if one is there. A 32-bit `CF_DIBV5`/`CF_DIB` (browsers,
+/// Discord) is read directly so see-through parts come out white rather than black; anything else
+/// goes through `CF_BITMAP`, which Windows synthesises from whatever format the image is in.
+pub fn paste_image(owner: HWND) -> Option<Image> {
+    unsafe {
+        OpenClipboard(Some(owner)).ok()?;
+        let out = [CF_DIBV5, CF_DIB].iter().find_map(|f| read_dib32(f.0 as u32)).or_else(|| {
+            let h = GetClipboardData(CF_BITMAP.0 as u32).ok()?;
+            let bmp = HBITMAP(h.0);
+            let mut bm = BITMAP::default();
+            if GetObjectW(bmp.into(), size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _)) == 0 {
+                return None;
+            }
+            let (w, h) = (u32::try_from(bm.bmWidth).ok()?, u32::try_from(bm.bmHeight).ok()?);
+            if w == 0 || h == 0 || w as u64 * h as u64 * 4 > MAX_PASTE_BYTES {
+                return None;
+            }
+            let mut bi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w as i32,
+                    biHeight: -(h as i32), // top-down, matching capture::Image
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut px = vec![0u8; w as usize * h as usize * 4];
+            let dc = GetDC(None);
+            let lines = GetDIBits(dc, bmp, 0, h, Some(px.as_mut_ptr() as *mut _), &mut bi, DIB_RGB_COLORS);
+            let _ = ReleaseDC(None, dc);
+            if lines == 0 {
+                return None;
+            }
+            for a in px.iter_mut().skip(3).step_by(4) {
+                *a = 255;
+            }
+            Some(Image { w, h, px })
+        });
+        let _ = CloseClipboard();
+        out
+    }
+}
+
+/// The clipboard's `format` (a DIB), if it's a 32-bit image this can read. Clipboard is open.
+unsafe fn read_dib32(format: u32) -> Option<Image> {
+    let h = GetClipboardData(format).ok()?;
+    let mem = windows::Win32::Foundation::HGLOBAL(h.0);
+    let p = GlobalLock(mem) as *const u8;
+    if p.is_null() {
+        return None;
+    }
+    let img = decode_dib32(std::slice::from_raw_parts(p, GlobalSize(mem)));
+    let _ = GlobalUnlock(mem);
+    img
+}
+
+/// A packed 32-bit DIB (header, optional masks, pixels) as an opaque top-down `Image`. Partly
+/// see-through pixels are laid over white; an alpha channel that's all 0 means "no alpha".
+fn decode_dib32(b: &[u8]) -> Option<Image> {
+    let u32_at = |o: usize| b.get(o..o + 4).map(|s| u32::from_le_bytes(s.try_into().unwrap()));
+    let i32_at = |o: usize| u32_at(o).map(|v| v as i32);
+    let size = u32_at(0)? as usize;
+    let (w, h) = (i32_at(4)?, i32_at(8)?);
+    let bits = b.get(14..16).map(|s| u16::from_le_bytes([s[0], s[1]]))?;
+    let compression = u32_at(16)?;
+    if size < 40 || bits != 32 || w <= 0 || h == 0 {
+        return None;
+    }
+    let (w, top_down, h) = (w as u32, h < 0, h.unsigned_abs());
+    if w as u64 * h as u64 * 4 > MAX_PASTE_BYTES {
+        return None;
+    }
+    let mut offset = size;
+    match compression {
+        0 => {} // BI_RGB: BGRx
+        3 => {
+            // BI_BITFIELDS: only the usual BGRA order. The masks follow a plain 40-byte header.
+            let at = if size >= 52 { 40 } else { size };
+            if (u32_at(at)?, u32_at(at + 4)?, u32_at(at + 8)?) != (0xff0000, 0xff00, 0xff) {
+                return None;
+            }
+            if size < 52 {
+                offset += 12;
+            }
+        }
+        _ => return None,
+    }
+    offset += u32_at(32)? as usize * 4; // colour table, rarely there at 32 bits
+    let len = w as usize * h as usize * 4;
+    let src = b.get(offset..offset.checked_add(len)?)?;
+    let row = w as usize * 4;
+    let mut px = Vec::with_capacity(len);
+    for y in 0..h as usize {
+        let sy = if top_down { y } else { h as usize - 1 - y };
+        px.extend_from_slice(&src[sy * row..(sy + 1) * row]);
+    }
+    let alphas = || px.iter().skip(3).step_by(4);
+    if alphas().all(|&a| a == 0) || alphas().all(|&a| a == 255) {
+        px.iter_mut().skip(3).step_by(4).for_each(|a| *a = 255);
+    } else {
+        // Premultiplied (every colour <= its alpha, as Chrome writes it) or straight alpha.
+        let premul = px.as_chunks::<4>().0.iter().all(|c| c[0] <= c[3] && c[1] <= c[3] && c[2] <= c[3]);
+        for c in px.as_chunks_mut::<4>().0 {
+            let a = c[3] as u32;
+            for v in &mut c[..3] {
+                let fg = if premul { *v as u32 } else { (*v as u32 * a + 127) / 255 };
+                *v = (fg + (255 * (255 - a) + 127) / 255).min(255) as u8;
+            }
+            c[3] = 255;
+        }
+    }
+    Some(Image { w, h, px })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 40-byte-header DIB of `w`×`h` with the given BGRA rows, bottom row first unless `top_down`.
+    fn dib(w: i32, h: i32, compression: u32, masks: bool, px: &[u8]) -> Vec<u8> {
+        let mut b = vec![0u8; 40];
+        b[0..4].copy_from_slice(&40u32.to_le_bytes());
+        b[4..8].copy_from_slice(&w.to_le_bytes());
+        b[8..12].copy_from_slice(&h.to_le_bytes());
+        b[12..14].copy_from_slice(&1u16.to_le_bytes());
+        b[14..16].copy_from_slice(&32u16.to_le_bytes());
+        b[16..20].copy_from_slice(&compression.to_le_bytes());
+        if masks {
+            for m in [0xff0000u32, 0xff00, 0xff] {
+                b.extend_from_slice(&m.to_le_bytes());
+            }
+        }
+        b.extend_from_slice(px);
+        b
+    }
+
+    #[test]
+    fn clipboard_dibs_decode() {
+        // Bottom-up, no alpha: rows flip, alpha becomes opaque.
+        let img = decode_dib32(&dib(1, 2, 0, false, &[1, 2, 3, 0, 4, 5, 6, 0])).unwrap();
+        assert_eq!(img.px, [4, 5, 6, 255, 1, 2, 3, 255]);
+        // Top-down with masks; straight half-transparent black lands on grey over white.
+        let img = decode_dib32(&dib(2, -1, 3, true, &[0, 0, 0, 128, 10, 20, 30, 255])).unwrap();
+        assert_eq!(img.px, [127, 127, 127, 255, 10, 20, 30, 255]);
+        // Premultiplied: a fully see-through pixel is white.
+        let img = decode_dib32(&dib(2, 1, 0, false, &[0, 0, 0, 0, 200, 200, 200, 200])).unwrap();
+        assert_eq!(img.px, [255, 255, 255, 255, 255, 255, 255, 255]);
+        // Too short, wrong depth or too big: refused instead of read past the end or allocated.
+        assert!(decode_dib32(&dib(2, 2, 0, false, &[0; 8])).is_none());
+        let mut d24 = dib(1, 1, 0, false, &[0; 4]);
+        d24[14] = 24;
+        assert!(decode_dib32(&d24).is_none());
+        assert!(decode_dib32(&dib(20000, 20000, 0, false, &[])).is_none());
     }
 }
