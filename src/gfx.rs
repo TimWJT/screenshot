@@ -452,6 +452,7 @@ fn decode_dib32(b: &[u8]) -> Option<Image> {
         return None;
     }
     let mut offset = size;
+    let mut has_alpha = true;
     match compression {
         0 => {} // BI_RGB: BGRx
         3 => {
@@ -460,13 +461,21 @@ fn decode_dib32(b: &[u8]) -> Option<Image> {
             if (u32_at(at)?, u32_at(at + 4)?, u32_at(at + 8)?) != (0xff0000, 0xff00, 0xff) {
                 return None;
             }
+            if size >= 56 {
+                match u32_at(52)? {
+                    0 => has_alpha = false,
+                    0xff00_0000 => {}
+                    _ => return None,
+                }
+            }
             if size < 52 {
-                offset += 12;
+                offset = offset.checked_add(12)?;
             }
         }
         _ => return None,
     }
-    offset += u32_at(32)? as usize * 4; // colour table, rarely there at 32 bits
+    let clr_bytes = (u32_at(32)? as usize).checked_mul(4)?;
+    offset = offset.checked_add(clr_bytes)?; // colour table, rarely there at 32 bits
     let len = w as usize * h as usize * 4;
     let src = b.get(offset..offset.checked_add(len)?)?;
     let row = w as usize * 4;
@@ -476,7 +485,7 @@ fn decode_dib32(b: &[u8]) -> Option<Image> {
         px.extend_from_slice(&src[sy * row..(sy + 1) * row]);
     }
     let alphas = || px.iter().skip(3).step_by(4);
-    if alphas().all(|&a| a == 0) || alphas().all(|&a| a == 255) {
+    if !has_alpha || alphas().all(|&a| a == 0) || alphas().all(|&a| a == 255) {
         px.iter_mut().skip(3).step_by(4).for_each(|a| *a = 255);
     } else {
         // Premultiplied (every colour <= its alpha, as Chrome writes it) or straight alpha.
@@ -532,5 +541,27 @@ mod tests {
         d24[14] = 24;
         assert!(decode_dib32(&d24).is_none());
         assert!(decode_dib32(&dib(20000, 20000, 0, false, &[])).is_none());
+
+        // V5 header with BI_BITFIELDS: alpha_mask=0 ignores padding bytes, 0xff000000 composites, other masks rejected.
+        let dib_v5 = |alpha_mask: u32, px: &[u8]| {
+            let mut b = vec![0u8; 124];
+            b[0..4].copy_from_slice(&124u32.to_le_bytes());
+            b[4..8].copy_from_slice(&1i32.to_le_bytes());
+            b[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+            b[12..14].copy_from_slice(&1u16.to_le_bytes());
+            b[14..16].copy_from_slice(&32u16.to_le_bytes());
+            b[16..20].copy_from_slice(&3u32.to_le_bytes());
+            b[40..44].copy_from_slice(&0xff0000u32.to_le_bytes());
+            b[44..48].copy_from_slice(&0xff00u32.to_le_bytes());
+            b[48..52].copy_from_slice(&0xffu32.to_le_bytes());
+            b[52..56].copy_from_slice(&alpha_mask.to_le_bytes());
+            b.extend_from_slice(px);
+            b
+        };
+        let img = decode_dib32(&dib_v5(0, &[10, 20, 30, 128])).unwrap();
+        assert_eq!(img.px, [10, 20, 30, 255], "alpha_mask=0 treats 4th byte as padding");
+        let img = decode_dib32(&dib_v5(0xff00_0000, &[0, 0, 0, 128])).unwrap();
+        assert_eq!(img.px, [127, 127, 127, 255], "alpha_mask=0xff000000 composites over white");
+        assert!(decode_dib32(&dib_v5(0x0000_00ff, &[0, 0, 0, 128])).is_none(), "non-standard alpha mask rejected");
     }
 }

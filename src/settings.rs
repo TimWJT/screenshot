@@ -227,14 +227,17 @@ fn parse(text: &str) -> Config {
     }
     // A settings file from before these options keeps what that version did: every toolbar
     // button, and Esc and double-click closing a pin (on top of the new ways to close).
-    if !seen.contains("toolbar_items") {
-        c.toolbar_items = TB_ALL;
-    }
-    if !seen.contains("pin_close_esc") {
-        c.pin_close_esc = true;
-    }
-    if !seen.contains("pin_close_dblclick") {
-        c.pin_close_dblclick = true;
+    // An empty file has no keys at all, so it stays on the current defaults.
+    if !seen.is_empty() {
+        if !seen.contains("toolbar_items") {
+            c.toolbar_items = TB_ALL;
+        }
+        if !seen.contains("pin_close_esc") {
+            c.pin_close_esc = true;
+        }
+        if !seen.contains("pin_close_dblclick") {
+            c.pin_close_dblclick = true;
+        }
     }
     c.pin_close_mods &= MOD_CONTROL.0 | MOD_ALT.0 | MOD_SHIFT.0 | MOD_WIN.0;
     if c.pin_close_vk > 0xff || pin_key_use(c.pin_close_mods, c.pin_close_vk).is_some() {
@@ -474,13 +477,65 @@ const HOTKEYF_ALT: u32 = 0x4;
 /// A child control: its handle, base 96-DPI (x, y, w, h), page (None = always shown) and style role.
 type Control = (HWND, i32, i32, i32, i32, Option<usize>, Role);
 
+#[derive(Clone, Copy)]
+struct Theme {
+    bg: COLORREF,
+    sidebar: COLORREF,
+    footer: COLORREF,
+    border: COLORREF,
+    text: COLORREF,
+    muted: COLORREF,
+    accent: COLORREF,
+    active_bg: COLORREF,
+    active_text: COLORREF,
+    hover_bg: COLORREF,
+}
+
+impl Theme {
+    /// Modern light palette on standard Windows; system colours in High Contrast / custom themes.
+    unsafe fn current() -> Self {
+        let sys_bg = GetSysColor(COLOR_WINDOW);
+        let sys_text = GetSysColor(COLOR_WINDOWTEXT);
+        if sys_bg != 0x00ff_ffff || sys_text != 0x0000_0000 {
+            let face = COLORREF(GetSysColor(COLOR_3DFACE));
+            let hi = COLORREF(GetSysColor(COLOR_HIGHLIGHT));
+            let hi_text = COLORREF(GetSysColor(COLOR_HIGHLIGHTTEXT));
+            return Self {
+                bg: COLORREF(sys_bg),
+                sidebar: face,
+                footer: face,
+                border: COLORREF(GetSysColor(COLOR_WINDOWFRAME)),
+                text: COLORREF(sys_text),
+                muted: COLORREF(GetSysColor(COLOR_GRAYTEXT)),
+                accent: hi_text,
+                active_bg: hi,
+                active_text: hi_text,
+                hover_bg: COLORREF(sys_bg),
+            };
+        }
+        Self {
+            bg: colorref(0xffffff),
+            sidebar: colorref(COL_SIDEBAR),
+            footer: colorref(COL_FOOTER),
+            border: colorref(COL_BORDER),
+            text: colorref(COL_TEXT),
+            muted: colorref(COL_MUTED),
+            accent: colorref(COL_ACCENT),
+            active_bg: colorref(COL_ACTIVE_BG),
+            active_text: colorref(COL_ACCENT),
+            hover_bg: colorref(COL_HOVER_BG),
+        }
+    }
+}
+
 struct SettingsWindow {
     hwnd: HWND,
     dpi: u32,
     font: HFONT,
     font_heading: HFONT,
     font_title: HFONT,
-    br_white: HBRUSH,
+    theme: Theme,
+    br_bg: HBRUSH,
     br_footer: HBRUSH,
     page: usize,
     hover_nav: Option<usize>,
@@ -555,15 +610,18 @@ pub fn page_key(msg: &MSG) -> bool {
         if msg.message != WM_KEYDOWN || (msg.hwnd != hwnd && !IsChild(hwnd, msg.hwnd).as_bool()) {
             return false;
         }
-        if GetKeyState(VK_CONTROL.0 as i32) >= 0 {
+        if GetKeyState(VK_CONTROL.0 as i32) >= 0 || GetKeyState(VK_MENU.0 as i32) < 0 {
             return false;
         }
-        // Let the shortcut boxes record Ctrl+PgUp / Ctrl+PgDn instead of switching pages.
-        if msg.hwnd == item(hwnd, ID_HOTKEY) || msg.hwnd == item(hwnd, ID_PIN_HOTKEY) {
+        let vk = VIRTUAL_KEY(msg.wParam.0 as u16);
+        let in_hotkey = msg.hwnd == item(hwnd, ID_HOTKEY) || msg.hwnd == item(hwnd, ID_PIN_HOTKEY);
+        // Let the shortcut boxes record Ctrl+PgUp / Ctrl+PgDn instead of switching pages,
+        // while keeping Ctrl+Tab working everywhere (hotkey boxes don't capture Tab).
+        if in_hotkey && matches!(vk, VK_PRIOR | VK_NEXT) {
             return false;
         }
         let back = GetKeyState(VK_SHIFT.0 as i32) < 0;
-        let step = match VIRTUAL_KEY(msg.wParam.0 as u16) {
+        let step = match vk {
             VK_TAB if back => NAV_ITEMS.len() - 1,
             VK_TAB | VK_NEXT => 1,
             VK_PRIOR => NAV_ITEMS.len() - 1,
@@ -598,8 +656,9 @@ unsafe fn paint_chrome(hwnd: HWND) {
             (dc, None)
         };
 
-        let fill = |r: RECT, col: u32| {
-            let br = CreateSolidBrush(colorref(col));
+        let th = w.theme;
+        let fill = |r: RECT, col: COLORREF| {
+            let br = CreateSolidBrush(col);
             FillRect(target, &r, br);
             let _ = DeleteObject(br.into());
         };
@@ -608,13 +667,13 @@ unsafe fn paint_chrome(hwnd: HWND) {
         let ft_y = px(FOOTER_Y);
 
         // Main content background, left sidebar, and bottom footer.
-        fill(RECT { left: sb_w, top: 0, right: cw, bottom: ft_y }, 0xffffff);
-        fill(RECT { left: 0, top: 0, right: sb_w, bottom: ft_y }, COL_SIDEBAR);
-        fill(RECT { left: 0, top: ft_y, right: cw, bottom: ch }, COL_FOOTER);
+        fill(RECT { left: sb_w, top: 0, right: cw, bottom: ft_y }, th.bg);
+        fill(RECT { left: 0, top: 0, right: sb_w, bottom: ft_y }, th.sidebar);
+        fill(RECT { left: 0, top: ft_y, right: cw, bottom: ch }, th.footer);
 
         // Crisp 1px structural dividers.
-        fill(RECT { left: sb_w - 1, top: 0, right: sb_w, bottom: ft_y }, COL_BORDER);
-        fill(RECT { left: 0, top: ft_y, right: cw, bottom: ft_y + 1 }, COL_BORDER);
+        fill(RECT { left: sb_w - 1, top: 0, right: sb_w, bottom: ft_y }, th.border);
+        fill(RECT { left: 0, top: ft_y, right: cw, bottom: ft_y + 1 }, th.border);
 
         // Page-specific subtle section dividers in content area.
         let div_ys: &[i32] = match w.page {
@@ -623,19 +682,19 @@ unsafe fn paint_chrome(hwnd: HWND) {
             _ => &[],
         };
         for &dy in div_ys {
-            fill(RECT { left: px(158), top: px(dy), right: px(WIN_W - 24), bottom: px(dy) + 1 }, COL_BORDER);
+            fill(RECT { left: px(158), top: px(dy), right: px(WIN_W - 24), bottom: px(dy) + 1 }, th.border);
         }
 
         // Sidebar title + version.
         SetBkMode(target, TRANSPARENT);
         let old_font = SelectObject(target, w.font_title.into());
-        SetTextColor(target, colorref(COL_TEXT));
+        SetTextColor(target, th.text);
         let mut title = wide("Screenshot");
         let mut tr = RECT { left: px(18), top: px(18), right: sb_w - px(8), bottom: px(40) };
         DrawTextW(target, &mut title[..10], &mut tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
         SelectObject(target, w.font.into());
-        SetTextColor(target, colorref(COL_MUTED));
+        SetTextColor(target, th.muted);
         let ver_str = format!("v{}", env!("CARGO_PKG_VERSION"));
         let mut ver = wide(&ver_str);
         let mut vr = RECT { left: px(18), top: px(40), right: sb_w - px(8), bottom: px(56) };
@@ -651,9 +710,9 @@ unsafe fn paint_chrome(hwnd: HWND) {
             let right = sb_w - px(10);
 
             if active || hovered {
-                let bg_col = if active { COL_ACTIVE_BG } else { COL_HOVER_BG };
-                let br = CreateSolidBrush(colorref(bg_col));
-                let pen = CreatePen(PS_SOLID, 1, colorref(bg_col));
+                let bg_col = if active { th.active_bg } else { th.hover_bg };
+                let br = CreateSolidBrush(bg_col);
+                let pen = CreatePen(PS_SOLID, 1, bg_col);
                 let ob = SelectObject(target, br.into());
                 let op = SelectObject(target, pen.into());
                 let rad = px(8);
@@ -665,8 +724,8 @@ unsafe fn paint_chrome(hwnd: HWND) {
             }
 
             if active {
-                let bar_br = CreateSolidBrush(colorref(COL_ACCENT));
-                let bar_pen = CreatePen(PS_SOLID, 1, colorref(COL_ACCENT));
+                let bar_br = CreateSolidBrush(th.accent);
+                let bar_pen = CreatePen(PS_SOLID, 1, th.accent);
                 let ob = SelectObject(target, bar_br.into());
                 let op = SelectObject(target, bar_pen.into());
                 let _ = RoundRect(target, left + px(3), top + px(7), left + px(6), bot - px(7), px(3), px(3));
@@ -675,10 +734,10 @@ unsafe fn paint_chrome(hwnd: HWND) {
                 let _ = DeleteObject(bar_br.into());
                 let _ = DeleteObject(bar_pen.into());
                 SelectObject(target, w.font_heading.into());
-                SetTextColor(target, colorref(COL_ACCENT));
+                SetTextColor(target, th.active_text);
             } else {
                 SelectObject(target, w.font.into());
-                SetTextColor(target, colorref(COL_TEXT));
+                SetTextColor(target, th.text);
             }
 
             let mut t = wide(label);
@@ -755,8 +814,9 @@ unsafe fn build(hwnd: HWND, style: WINDOW_STYLE) {
     let dpi = GetDpiForWindow(hwnd).max(96);
     let px = |v: i32| v * dpi as i32 / 96;
     let (font, font_heading, font_title) = make_fonts(dpi);
-    let br_white = CreateSolidBrush(colorref(0xffffff));
-    let br_footer = CreateSolidBrush(colorref(COL_FOOTER));
+    let theme = Theme::current();
+    let br_bg = CreateSolidBrush(theme.bg);
+    let br_footer = CreateSolidBrush(theme.footer);
 
     let mut controls = Vec::new();
     let mut child = |page: Option<usize>, role: Role, class: PCWSTR, text: &str, style: u32, id: i32, x: i32, y: i32, w: i32, h: i32| -> HWND {
@@ -920,7 +980,8 @@ unsafe fn build(hwnd: HWND, style: WINDOW_STYLE) {
             font,
             font_heading,
             font_title,
-            br_white,
+            theme,
+            br_bg,
             br_footer,
             page: 0,
             hover_nav: None,
@@ -1163,25 +1224,39 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let dc = HDC(wp.0 as *mut _);
             let ctrl = HWND(lp.0 as *mut _);
             SetBkMode(dc, TRANSPARENT);
-            let (role, br_white, br_footer) = WINDOW.with(|w| {
-                let Ok(w) = w.try_borrow() else { return (Role::Normal, HBRUSH::default(), HBRUSH::default()) };
-                let Some(w) = w.as_ref() else { return (Role::Normal, HBRUSH::default(), HBRUSH::default()) };
+            let (role, theme, br_bg, br_footer) = WINDOW.with(|w| {
+                let Ok(w) = w.try_borrow() else { return (Role::Normal, None, HBRUSH::default(), HBRUSH::default()) };
+                let Some(w) = w.as_ref() else { return (Role::Normal, None, HBRUSH::default(), HBRUSH::default()) };
                 let role = w.controls.iter().find(|c| c.0 == ctrl).map(|c| c.6).unwrap_or(Role::Normal);
-                (role, w.br_white, w.br_footer)
+                (role, Some(w.theme), w.br_bg, w.br_footer)
             });
+            let th = theme.unwrap_or_else(|| Theme::current());
             let col = match role {
-                Role::Muted | Role::Footer => COL_MUTED,
-                Role::Heading | Role::Normal => COL_TEXT,
+                Role::Muted | Role::Footer => th.muted,
+                Role::Heading | Role::Normal => th.text,
             };
-            SetTextColor(dc, colorref(col));
+            SetTextColor(dc, col);
             let br = if role == Role::Footer && !br_footer.is_invalid() {
                 br_footer
-            } else if !br_white.is_invalid() {
-                br_white
+            } else if !br_bg.is_invalid() {
+                br_bg
             } else {
                 GetSysColorBrush(COLOR_WINDOW)
             };
             LRESULT(br.0 as isize)
+        }
+        WM_SYSCOLORCHANGE => {
+            WINDOW.with(|w| {
+                let Ok(mut w) = w.try_borrow_mut() else { return };
+                let Some(w) = w.as_mut() else { return };
+                let _ = DeleteObject(w.br_bg.into());
+                let _ = DeleteObject(w.br_footer.into());
+                w.theme = Theme::current();
+                w.br_bg = CreateSolidBrush(w.theme.bg);
+                w.br_footer = CreateSolidBrush(w.theme.footer);
+            });
+            let _ = InvalidateRect(Some(hwnd), None, true);
+            LRESULT(0)
         }
         // While Settings is in front, pressing the current shortcut should record it in the
         // shortcut box, not start a capture.
@@ -1238,7 +1313,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let _ = DeleteObject(w.font.into());
                 let _ = DeleteObject(w.font_heading.into());
                 let _ = DeleteObject(w.font_title.into());
-                let _ = DeleteObject(w.br_white.into());
+                let _ = DeleteObject(w.br_bg.into());
                 let _ = DeleteObject(w.br_footer.into());
             }
             crate::apply_hotkeys();
@@ -1300,6 +1375,10 @@ mod tests {
         let c = parse(&format(&Config::default()));
         assert_eq!(c.toolbar_items, TB_DEFAULT);
         assert!(!c.pin_close_esc && !c.pin_close_dblclick);
+        // Empty file: stays on current defaults rather than triggering migration.
+        let empty = parse("");
+        assert_eq!(empty.toolbar_items, TB_DEFAULT);
+        assert!(!empty.pin_close_esc && !empty.pin_close_dblclick);
     }
 
     #[test]

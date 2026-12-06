@@ -320,7 +320,7 @@ pub fn capture_after(full: bool, secs: u32, ms: u32) {
 }
 
 /// True while a capture window is up, or one was launched a moment ago and is still starting.
-fn capture_busy() -> bool {
+pub fn capture_busy() -> bool {
     let recent = LAST_LAUNCH.with(|t| t.get().is_some_and(|t| t.elapsed().as_millis() < 700));
     recent || unsafe { FindWindowW(overlay::CLASS, None).is_ok() }
 }
@@ -1335,7 +1335,7 @@ fn main() {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let icc = INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_HOTKEY_CLASS | ICC_LINK_CLASS | ICC_STANDARD_CLASSES | ICC_TAB_CLASSES,
+            dwICC: ICC_HOTKEY_CLASS | ICC_LINK_CLASS | ICC_STANDARD_CLASSES,
         };
         let _ = InitCommonControlsEx(&icc);
     }

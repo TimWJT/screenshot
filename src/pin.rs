@@ -397,6 +397,20 @@ unsafe fn draw_badge(hwnd: HWND, dc: HDC, cw: i32, ch: i32, text: &str, accent: 
 /// Hide the pin and open it in the editor, where it sits, to draw on. Finishing there puts the
 /// result back here (`replace`); however the editor ends, the pin comes back (`TIMER_EDIT`).
 unsafe fn start_edit(hwnd: HWND) {
+    if crate::capture_busy() {
+        let shown = with_pin(hwnd, |p| {
+            if p.editing.is_none() && !p.ct_pending {
+                p.badge = Some("Capture already open".into());
+                return true;
+            }
+            false
+        });
+        if shown == Some(true) {
+            SetTimer(Some(hwnd), TIMER_BADGE, 1400, None);
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        return;
+    }
     let Some(img) = with_pin(hwnd, |p| p.editing.is_none().then(|| p.img.clone())).flatten() else { return };
     let id = hwnd.0 as isize;
     let path = crate::capture::pin_edit_path(id);
