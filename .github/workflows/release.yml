@@ -219,7 +219,12 @@ jobs:
           draft: true
           files: dist/*
           body: |
-            ## Which file do I download?
+            ## ⬇️ [Download Screenshot for Windows](https://github.com/TimWJT/screenshot/releases/download/${{ github.ref_name }}/Screenshot_${{ needs.build.outputs.version }}_x64-setup.exe)
+
+            **Recommended for most people.** Once it has downloaded, open the file and follow the steps.
+            Want a different file? See **Other downloads** below.
+
+            ## Other downloads
 
             | You want | Download the file ending in |
             |---|---|

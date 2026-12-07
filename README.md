@@ -6,9 +6,11 @@ One 550 KB exe with no runtime and no installer required. It sits in the tray an
 
 ## Download
 
-### [→ Download the latest version](https://github.com/TimWJT/screenshot/releases/latest)
+### [⬇️ Download Screenshot for Windows](https://github.com/TimWJT/screenshot/releases/latest)
 
-On that page, open **Assets** and pick **one** file:
+**Recommended for most people.** On that page, click **Download Screenshot for Windows** at the top, then open the file it downloads.
+
+**Other downloads:** on the same page, open **Assets** and pick **one** file:
 
 | You want | Download the file ending in |
 |---|---|
