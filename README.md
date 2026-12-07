@@ -6,9 +6,9 @@ One 550 KB exe with no runtime and no installer required. It sits in the tray an
 
 ## Download
 
-### [⬇️ Download Screenshot for Windows](https://github.com/TimWJT/screenshot/releases/latest)
+[![Download for Windows (recommended)](assets/download-button.svg)](https://github.com/TimWJT/screenshot/releases/latest)
 
-**Recommended for most people.** On that page, click **Download Screenshot for Windows** at the top, then open the file it downloads.
+**Not sure which file to pick? Click the green button**, then click the same green button at the top of the page it opens. Open the file it downloads and follow the steps.
 
 **Other downloads:** on the same page, open **Assets** and pick **one** file:
 

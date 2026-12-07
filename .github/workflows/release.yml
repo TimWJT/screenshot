@@ -219,12 +219,13 @@ jobs:
           draft: true
           files: dist/*
           body: |
-            ## ⬇️ [Download Screenshot for Windows](https://github.com/TimWJT/screenshot/releases/download/${{ github.ref_name }}/Screenshot_${{ needs.build.outputs.version }}_x64-setup.exe)
+            [![Download for Windows (recommended)](https://raw.githubusercontent.com/TimWJT/screenshot/main/assets/download-button.svg)](https://github.com/TimWJT/screenshot/releases/download/${{ github.ref_name }}/Screenshot_${{ needs.build.outputs.version }}_x64-setup.exe)
 
-            **Recommended for most people.** Once it has downloaded, open the file and follow the steps.
-            Want a different file? See **Other downloads** below.
+            **Not sure which file to pick? Click the green button.** It downloads the installer. Open the file once it has downloaded and follow the steps.
 
             ## Other downloads
+
+            Only if you want something different. These are under **Assets** at the bottom of this page.
 
             | You want | Download the file ending in |
             |---|---|
