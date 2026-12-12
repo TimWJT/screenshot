@@ -402,7 +402,8 @@ mod tests {
     use super::*;
 
     /// The GPU grab must give the same picture as GDI. A clock or a blinking caret may change
-    /// between the two, so nearly every pixel, not every one, has to match.
+    /// between the two, so nearly every pixel, not every one, has to match. A playing video
+    /// changes far more, so the check is skipped when two GDI grabs in a row already differ.
     #[test]
     fn gpu_grab_matches_gdi() {
         crate::overlay::warm_gpu_now();
@@ -413,10 +414,17 @@ mod tests {
         };
         // Build machines and remote sessions may have no duplication: GDI is used there.
         let Some(gpu) = grab_dxgi(&dev, x, y, w, h) else { return };
+        let Some(gdi2) = grab_screen(None) else { return };
         assert_eq!((gpu.w, gpu.h), (gdi.img.w, gdi.img.h));
-        let same = gpu.px.as_chunks::<4>().0.iter().zip(gdi.img.px.as_chunks::<4>().0).filter(|(a, b)| a == b).count();
+        let same = |a: &[u8], b: &[u8]| a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).filter(|(a, b)| a == b).count();
         let total = (gpu.w * gpu.h) as usize;
-        assert!(same * 100 >= total * 99, "only {same} of {total} pixels match");
+        let still = same(&gdi.img.px, &gdi2.img.px);
+        if still * 100 < total * 99 {
+            eprintln!("screen is changing ({still} of {total} pixels stayed), so GPU and GDI grabs can't be compared");
+        } else {
+            let same = same(&gpu.px, &gdi.img.px).max(same(&gpu.px, &gdi2.img.px));
+            assert!(same * 100 >= total * 99, "only {same} of {total} pixels match");
+        }
         assert!(gpu.px.iter().skip(3).step_by(4).all(|&a| a == 255));
     }
 

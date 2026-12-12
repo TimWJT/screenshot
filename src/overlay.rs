@@ -227,14 +227,14 @@ impl Drop for GdiShot {
 }
 
 /// Starting the graphics driver is most of the time it takes to show the first Direct2D frame
-/// (one to two seconds on some laptops), so a standby process does it before it's woken. A
-/// capture started without one starts it on another thread, alongside grabbing the screen,
-/// while GDI draws meanwhile. The device is only kept until the window's own render target exists.
+/// (one to two seconds on some laptops), so a capture starts it on another thread, alongside
+/// grabbing the screen, while GDI draws meanwhile. The device is only kept until the window's own render target exists.
 static WARM_DONE: AtomicBool = AtomicBool::new(false);
 static WARM_DEVICE: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
 static OVERLAY_HWND: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 /// Start the graphics driver now, on this thread.
+#[cfg(test)]
 pub fn warm_gpu_now() {
     warm();
 }
@@ -330,11 +330,23 @@ const TIMER_TOAST: usize = 1;
 thread_local! {
     static OVERLAY: RefCell<Option<Overlay>> = const { RefCell::new(None) };
     static HIGH_SURROGATE: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
-    /// The editor's window and render target, made ahead of time by `prepare`.
-    static PREPARED: RefCell<Option<(HWND, ID2D1HwndRenderTarget)>> = const { RefCell::new(None) };
 }
 
 pub const CLASS: PCWSTR = w!("TimWJT.Screenshot.Overlay");
+
+/// Is an editor on screen, in any process? Only visible windows count.
+pub fn any_shown() -> bool {
+    unsafe {
+        let mut after: Option<HWND> = None;
+        while let Ok(h) = FindWindowExW(None, after, CLASS, None) {
+            if IsWindowVisible(h).as_bool() {
+                return true;
+            }
+            after = Some(h);
+        }
+    }
+    false
+}
 
 pub fn is_open() -> bool {
     OVERLAY.with(|o| o.try_borrow().map(|o| o.is_some()).unwrap_or(true))
@@ -380,27 +392,6 @@ fn create_target(hwnd: HWND, w: u32, h: u32) -> Option<ID2D1HwndRenderTarget> {
     })
 }
 
-/// Make the editor's window and its GPU render target now, hidden and 1×1 so they hold next
-/// to no memory, for a standby process to use when it's woken: creating the render target is
-/// the slowest part of showing the editor (40+ ms), and resizing one is quick.
-pub fn prepare() {
-    if PREPARED.with(|p| p.borrow().is_some()) {
-        return;
-    }
-    register_class();
-    unsafe {
-        let Ok(hwnd) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, CLASS, w!("Screenshot"), WS_POPUP, 0, 0, 1, 1, None, None, Some(hinstance()), None) else {
-            return;
-        };
-        match create_target(hwnd, 1, 1) {
-            Some(rt) => PREPARED.with(|p| *p.borrow_mut() = Some((hwnd, rt))),
-            None => {
-                let _ = DestroyWindow(hwnd);
-            }
-        }
-    }
-}
-
 /// `select`, in the screenshot's coordinates (left, top, right, bottom), starts with that area
 /// selected, as when an earlier screenshot is opened again for editing. `pin` is the pinned
 /// screenshot being drawn on, if it's one: finishing puts the result back on that pin.
@@ -425,25 +416,10 @@ pub fn open(shot: Shot, full: bool, select: Option<(i32, i32, i32, i32)>, pin: O
         let cfg = settings::get();
 
         let (w, h) = (shot.img.w, shot.img.h);
-        // The window made ahead of time, moved over the desktop and its target resized to fit.
-        let prepared = PREPARED.with(|p| p.borrow_mut().take()).and_then(|(hwnd, rt)| {
-            if SetWindowPos(hwnd, Some(HWND_TOPMOST), ox, oy, w as i32, h as i32, SWP_NOACTIVATE).is_err() {
-                let _ = DestroyWindow(hwnd);
-                return None;
-            }
-            // Too wide for the GPU after all: keep the window, and paint makes a software target.
-            let fits = rt.Resize(&D2D_SIZE_U { width: w, height: h }).is_ok() && rt.GetMaximumBitmapSize() >= w.max(h);
-            Some((hwnd, fits.then_some(rt)))
-        });
-        let (hwnd, rt) = match prepared {
-            Some(p) => p,
-            None => {
-                let Ok(hwnd) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, CLASS, w!("Screenshot"), WS_POPUP, ox, oy, w as i32, h as i32, None, None, Some(hinstance()), None) else {
-                    return;
-                };
-                (hwnd, None)
-            }
+        let Ok(hwnd) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, CLASS, w!("Screenshot"), WS_POPUP, ox, oy, w as i32, h as i32, None, None, Some(hinstance()), None) else {
+            return;
         };
+        let rt = None;
 
         let mut o = Overlay {
             hwnd,
@@ -2455,6 +2431,56 @@ mod tests {
         render(&mut o, "scene-pick");
     }
 
+    /// Memory after each step of a capture, in the order a real one takes them. Run with:
+    /// cargo test --release mem_steps -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn mem_steps() {
+        #[repr(C)]
+        #[derive(Default)]
+        struct Pmc { cb: u32, faults: u32, peak_ws: usize, ws: usize, a: usize, b: usize, c: usize, d: usize, pf: usize, peak_pf: usize, private: usize }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn K32GetProcessMemoryInfo(p: isize, m: *mut Pmc, cb: u32) -> i32;
+        }
+        let mut last = 0f64;
+        let mut mem = |step: &str| {
+            let mut m = Pmc { cb: size_of::<Pmc>() as u32, ..Default::default() };
+            unsafe { K32GetProcessMemoryInfo(-1, &mut m, m.cb) };
+            let p = m.private as f64 / 1048576.0;
+            println!("MEM {step:<40} set aside {p:>7.1} MB  (+{:>6.1})   in RAM {:>7.1} MB", p - last, m.ws as f64 / 1048576.0);
+            last = p;
+        };
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        }
+        mem("start");
+        let shot = capture::grab_screen(None).unwrap();
+        mem("1. screen copied (GDI)");
+        let g = GdiShot::new(&shot.img);
+        mem("2. quick-start copies (plain + greyed)");
+        drop(g);
+        mem("   ...and freed again");
+        warm_gpu_now();
+        mem("3. graphics driver started");
+        unsafe {
+            open(Shot { x: shot.x, y: shot.y, img: shot.img.clone() }, false, Some((100, 100, 900, 700)), None);
+            let _ = ShowWindow(HWND(OVERLAY_HWND.load(Ordering::Acquire)), SW_HIDE);
+        }
+        mem("4. editor window open (+ its own copy)");
+        with(|o| {
+            o.gdi = None;
+            o.paint()
+        });
+        mem("5. first graphics-card frame");
+        for _ in 0..30 {
+            with(|o| o.paint());
+        }
+        mem("6. after 30 more frames");
+        drop(shot);
+        mem("7. test's own copy dropped");
+    }
+
     /// Times each step of a capture on the real screen. Run with:
     /// cargo test --release bench_capture -- --ignored --nocapture
     #[test]
@@ -2485,7 +2511,7 @@ mod tests {
         let shot = time("grab_screen", 15, || capture::grab_screen(dev.as_ref()).unwrap());
         println!("BENCH screen {}x{}", shot.img.w, shot.img.h);
         time("window_rects + monitors", 15, || (capture::window_rects(), capture::monitors()));
-        time("GdiShot::new (no standby)", 9, || GdiShot::new(&shot.img));
+        time("GdiShot::new", 9, || GdiShot::new(&shot.img));
         let (w, h) = (shot.img.w, shot.img.h);
 
         // A hidden window the size of the desktop, as the editor has, to time real frames.

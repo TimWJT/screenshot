@@ -37,7 +37,6 @@ const WM_HOOKED: u32 = WM_APP + 2;
 const WM_UPDATE: u32 = WM_APP + 3;
 const TIMER_CAPTURE: usize = 1;
 const TIMER_TRAY: usize = 2;
-const TIMER_STANDBY: usize = 3;
 const TIMER_UPDATE: usize = 4;
 const TIMER_INSTALL: usize = 5;
 const HK_MAIN: i32 = 1;
@@ -74,8 +73,6 @@ thread_local! {
     static PENDING_FULL: Cell<bool> = const { Cell::new(false) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
     static LAST_LAUNCH: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
-    /// The timer that starts the next standby process is running.
-    static STANDBY_PENDING: Cell<bool> = const { Cell::new(false) };
     static TRAY_TRIES: Cell<u32> = const { Cell::new(0) };
     /// The file the last "saved" notification was about, opened when it's clicked.
     static LAST_SAVED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -90,27 +87,6 @@ thread_local! {
     static DOWNLOADING: Cell<bool> = const { Cell::new(false) };
     /// A downloaded installer and its verified signature, waiting for the capture being edited to finish.
     static PENDING_INSTALL: std::cell::RefCell<Option<(std::path::PathBuf, Vec<u8>)>> = const { std::cell::RefCell::new(None) };
-    /// Per-instance token for standby event names, preventing other processes from squatting them.
-    static STANDBY_TOKEN: std::cell::OnceCell<String> = const { std::cell::OnceCell::new() };
-}
-
-fn standby_token() -> String {
-    STANDBY_TOKEN.with(|t| {
-        t.get_or_init(|| {
-            let pid = std::process::id();
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            format!("{pid}-{nanos:x}")
-        })
-        .clone()
-    })
-}
-
-fn standby_event_name(token: &str, full: bool) -> Vec<u16> {
-    let kind = if full { "StandbyFull" } else { "Standby" };
-    wide(&format!("Local\\TimWJT.Screenshot.{kind}.{token}"))
 }
 
 pub fn main_hwnd() -> HWND {
@@ -240,8 +216,6 @@ fn read_pin(bytes: &[u8]) -> Option<(capture::Image, i32, i32)> {
 struct Args {
     /// Internal: this process is a one-off capture started by the tray process.
     capture: bool,
-    /// Internal: wait, ready, to be a capture for the tray process with this (PID, event token).
-    standby: Option<(u32, String)>,
     /// Close the tray app, its pins and any open capture (the uninstaller uses this).
     quit: bool,
     tray_only: bool,
@@ -261,11 +235,6 @@ fn parse_args<I: IntoIterator<Item = String>>(it: I) -> Args {
         match s.as_str() {
             "--tray" => a.tray_only = true,
             "--capture" => a.capture = true,
-            "--standby" => {
-                if let (Some(pid), Some(tok)) = (it.next().and_then(|n| n.parse().ok()), it.next()) {
-                    a.standby = Some((pid, tok));
-                }
-            }
             "--quit" => a.quit = true,
             "--full" => a.full = true,
             "--edit" => a.edit = true,
@@ -322,13 +291,13 @@ pub fn capture_after(full: bool, secs: u32, ms: u32) {
 /// True while a capture window is up, or one was launched a moment ago and is still starting.
 pub fn capture_busy() -> bool {
     let recent = LAST_LAUNCH.with(|t| t.get().is_some_and(|t| t.elapsed().as_millis() < 700));
-    recent || unsafe { FindWindowW(overlay::CLASS, None).is_ok() }
+    recent || overlay::any_shown()
 }
 
 // Each capture runs in a short-lived child process. Direct2D and the graphics driver keep
 // 100+ MB of memory around after the editor closes, and only exiting gives it back, so the
-// tray process never touches Direct2D and stays at a couple of megabytes. A standby child is
-// started ahead of time, so a capture doesn't wait for a process to start up.
+// tray process never touches Direct2D and stays at a couple of megabytes. Nothing is started
+// ahead of time, so no memory is held while no capture is up.
 fn capture_now(full: bool, flush: bool) {
     if capture_busy() {
         return;
@@ -340,7 +309,7 @@ fn capture_now(full: bool, flush: bool) {
         // Let the child take the foreground; this process got the hotkey, so it may pass that on.
         let _ = AllowSetForegroundWindow(ASFW_ANY);
     }
-    let started = wake_standby(full) || {
+    let started = {
         let mut args = vec!["--capture".to_string()];
         if full {
             args.push("--full".into());
@@ -349,13 +318,6 @@ fn capture_now(full: bool, flush: bool) {
     };
     if started {
         LAST_LAUNCH.with(|t| t.set(Some(std::time::Instant::now())));
-    }
-    // Have the next one ready, once this one is done starting.
-    unsafe {
-        // Not pushed back by a second quick capture, which would leave it with none ready.
-        if !STANDBY_PENDING.with(|p| p.replace(true)) {
-            SetTimer(Some(main_hwnd()), TIMER_STANDBY, 1500, None);
-        }
     }
 }
 
@@ -403,8 +365,8 @@ fn spawn_self(args: &[String]) -> bool {
 fn spawn_process(args: &[String]) -> Option<HANDLE> {
     let Ok(exe) = std::env::current_exe() else { return None };
     let mut cmd = wide(&format!("\"{}\" {}", exe.display(), args.join(" ")));
-    // Without FORCEOFFFEEDBACK the pointer spins for seconds after starting a standby process,
-    // because Windows waits for it to show a window, which it doesn't.
+    // Without FORCEOFFFEEDBACK the pointer spins for seconds after starting a capture process,
+    // because Windows waits for it to show a window, which it may not do at once.
     let si = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, dwFlags: STARTF_FORCEOFFFEEDBACK, ..Default::default() };
     let mut pi = PROCESS_INFORMATION::default();
     unsafe {
@@ -414,73 +376,6 @@ fn spawn_process(args: &[String]) -> Option<HANDLE> {
         }
         let _ = CloseHandle(pi.hThread);
         Some(pi.hProcess)
-    }
-}
-
-fn wake_standby(full: bool) -> bool {
-    let name = standby_event_name(&standby_token(), full);
-    unsafe {
-        let Ok(ev) = OpenEventW(EVENT_MODIFY_STATE, false, pcwstr(&name)) else {
-            return false;
-        };
-        let ok = SetEvent(ev).is_ok();
-        let _ = CloseHandle(ev);
-        ok
-    }
-}
-
-fn start_standby() {
-    let tok = standby_token();
-    let name = standby_event_name(&tok, false);
-    unsafe {
-        if let Ok(ev) = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, pcwstr(&name)) {
-            let _ = CloseHandle(ev);
-            return;
-        }
-    }
-    spawn_self(&["--standby".into(), std::process::id().to_string(), tok]);
-}
-
-/// Load everything a capture needs, then wait to be woken by the tray process.
-fn standby_main(tray_pid: u32, token: &str) {
-    let region_name = standby_event_name(token, false);
-    let full_name = standby_event_name(token, true);
-    unsafe {
-        let Ok(tray) = OpenProcess(PROCESS_SYNCHRONIZE, false, tray_pid) else { return };
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        gfx::with(|_| ());
-        overlay::warm_gpu_now();
-        overlay::prepare();
-        let Ok(region) = CreateEventW(None, false, false, pcwstr(&region_name)) else { return };
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            // Another standby is already waiting.
-            let _ = CloseHandle(region);
-            return;
-        }
-        let Ok(full) = CreateEventW(None, false, false, pcwstr(&full_name)) else { return };
-        dim::prepare();
-        // The dim window is a top-level window, so keep its messages moving while waiting.
-        let handles = [region, full, tray];
-        let woke = loop {
-            let w = MsgWaitForMultipleObjects(Some(&handles), false, INFINITE, QS_ALLINPUT);
-            if w.0 != WAIT_OBJECT_0.0 + handles.len() as u32 {
-                break w;
-            }
-            let mut msg = MSG::default();
-            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        };
-        // Gone from view at once, so the tray starts a new standby instead of waking this one.
-        let _ = CloseHandle(region);
-        let _ = CloseHandle(full);
-        let _ = CloseHandle(tray);
-        match woke {
-            WAIT_OBJECT_0 => run_capture(false),
-            w if w.0 == WAIT_OBJECT_0.0 + 1 => run_capture(true),
-            _ => {}
-        }
     }
 }
 
@@ -657,7 +552,7 @@ fn offer_update() {
 /// it, and whatever was drawn on it would be lost. Checked again every second until it's closed.
 fn install_when_free() {
     unsafe {
-        if FindWindowW(overlay::CLASS, None).is_ok() {
+        if overlay::any_shown() {
             SetTimer(Some(main_hwnd()), TIMER_INSTALL, 1000, None);
             return;
         }
@@ -1175,12 +1070,6 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             capture_now(PENDING_FULL.with(|p| p.get()), true);
             LRESULT(0)
         }
-        WM_TIMER if wp.0 == TIMER_STANDBY => {
-            let _ = KillTimer(Some(hwnd), TIMER_STANDBY);
-            STANDBY_PENDING.with(|p| p.set(false));
-            start_standby();
-            LRESULT(0)
-        }
         WM_TIMER if wp.0 == TIMER_UPDATE => {
             if settings::get().check_updates {
                 update::check(hwnd, WM_UPDATE, false);
@@ -1313,11 +1202,8 @@ fn forward_to_running(raw_args: &[String]) -> bool {
 fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let args = parse_args(raw_args.clone());
-    if args.capture || args.standby.is_some() {
-        match args.standby {
-            Some((pid, ref tok)) => standby_main(pid, tok),
-            None => capture_main(args.full, args.edit, args.edit_pin),
-        }
+    if args.capture {
+        capture_main(args.full, args.edit, args.edit_pin);
         // Everything is saved by now. Exiting normally runs the Direct2D and Direct3D teardown,
         // which faults (0x87A) once the windows are gone, and Windows then spends seconds on a
         // crash report while holding on to the memory. Ending the process outright skips that.
@@ -1375,12 +1261,6 @@ fn main() {
     add_tray_retrying();
     apply_hotkeys();
     settings::prefer_power_saving_gpu();
-    // Skip pre-warming standby if this launch is about to start an immediate capture,
-    // avoiding a simultaneous double-D3D11 startup; capture_now schedules standby afterwards.
-    let immediate_capture = !args.tray_only && !args.settings && args.delay == 0;
-    if !immediate_capture {
-        start_standby();
-    }
     // Off this thread: the temp folder can hold thousands of files.
     std::thread::spawn(update::clean_up);
     // The first update check waits a minute, to stay out of the way while Windows starts up.
