@@ -450,6 +450,7 @@ fn standby_main(tray_pid: u32, token: &str) {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         gfx::with(|_| ());
         overlay::warm_gpu_now();
+        overlay::prepare();
         let Ok(region) = CreateEventW(None, false, false, pcwstr(&region_name)) else { return };
         if GetLastError() == ERROR_ALREADY_EXISTS {
             // Another standby is already waiting.
@@ -543,7 +544,7 @@ fn run_capture_with(full: bool, edit: Option<(Image, Option<(i32, i32)>)>, pin: 
         dim::show();
         overlay::warm_gpu();
         settings::load();
-        match capture::grab_screen() {
+        match capture::grab_screen(overlay::warm_device().as_ref()) {
             Some(mut shot) => {
                 let fresh = edit.is_none();
                 let select = edit.map(|(img, at)| match at {

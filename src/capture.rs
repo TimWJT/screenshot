@@ -1,8 +1,11 @@
 use std::ffi::c_void;
 
-use windows::core::BOOL;
+use windows::core::{Interface, BOOL};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -115,84 +118,219 @@ const MAX_RAW_BYTES: u64 = 256 << 20;
 
 impl Image {
     pub fn write_raw(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let mut out = Vec::with_capacity(8 + self.px.len());
-        out.extend_from_slice(&self.w.to_le_bytes());
-        out.extend_from_slice(&self.h.to_le_bytes());
-        out.extend_from_slice(&self.px);
+        use std::io::Write;
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(format!(".{}.tmp", std::process::id()));
         let tmp = std::path::PathBuf::from(tmp);
-        std::fs::write(&tmp, out)?;
-        std::fs::rename(&tmp, path).inspect_err(|_| {
+        // Header and pixels written straight from where they are, without first copying a
+        // full-screen image into one buffer.
+        let written = std::fs::File::create(&tmp).and_then(|mut f| {
+            f.write_all(&self.w.to_le_bytes())?;
+            f.write_all(&self.h.to_le_bytes())?;
+            f.write_all(&self.px)
+        });
+        written.and_then(|()| std::fs::rename(&tmp, path)).inspect_err(|_| {
             let _ = std::fs::remove_file(&tmp);
         })
     }
 
     pub fn read_raw(path: &std::path::Path) -> Option<Image> {
-        let meta = std::fs::metadata(path).ok()?;
-        if meta.len() > MAX_RAW_BYTES {
+        use std::io::Read;
+        let mut f = std::fs::File::open(path).ok()?;
+        let len = f.metadata().ok()?.len();
+        if len > MAX_RAW_BYTES {
             return None;
         }
-        let bytes = std::fs::read(path).ok()?;
-        let w = u32::from_le_bytes(bytes.get(0..4)?.try_into().ok()?);
-        let h = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?);
-        let px = bytes.get(8..)?;
-        (w > 0 && h > 0 && px.len() as u64 == w as u64 * h as u64 * 4).then(|| Image { w, h, px: px.to_vec() })
+        let mut head = [0u8; 8];
+        f.read_exact(&mut head).ok()?;
+        let w = u32::from_le_bytes(head[0..4].try_into().ok()?);
+        let h = u32::from_le_bytes(head[4..8].try_into().ok()?);
+        if w == 0 || h == 0 || len - 8 != w as u64 * h as u64 * 4 {
+            return None;
+        }
+        // Read straight into the pixel buffer, not into one buffer and then copied out of it.
+        let mut px = Vec::with_capacity((len - 8) as usize);
+        f.read_to_end(&mut px).ok()?;
+        (px.len() as u64 == len - 8).then_some(Image { w, h, px })
     }
 }
 
-pub fn grab_screen() -> Option<Shot> {
+/// Set every pixel's alpha byte to 255. Four bytes at a time where the buffer allows, which
+/// is several times quicker than a byte at a time on a full-screen image.
+pub fn set_opaque(px: &mut [u8]) {
+    // SAFETY: any bit pattern is a valid u32; `align_to_mut` only hands out aligned words.
+    let (pre, words, post) = unsafe { px.align_to_mut::<u32>() };
+    if pre.is_empty() {
+        for p in words {
+            *p |= u32::from_le_bytes([0, 0, 0, 255]);
+        }
+        for a in post.iter_mut().skip(3).step_by(4) {
+            *a = 255;
+        }
+    } else {
+        for a in px.iter_mut().skip(3).step_by(4) {
+            *a = 255;
+        }
+    }
+}
+
+/// Everything on every monitor. Through the graphics card when `gpu` is given and it drives
+/// every monitor, which takes a few milliseconds; otherwise, or if that fails, through GDI,
+/// which waits for the compositor to copy the screen back and takes 40 to 60.
+pub fn grab_screen(gpu: Option<&ID3D11Device>) -> Option<Shot> {
+    let (x, y, w, h) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let img = gpu.and_then(|d| grab_dxgi(d, x, y, w, h)).or_else(|| grab_gdi(x, y, w, h))?;
+    Some(Shot { x, y, img })
+}
+
+/// Desktop Duplication: the compositor's own copy of each monitor, read straight off the GPU.
+/// None whenever its picture might differ from GDI's (a rotated or HDR monitor, or one driven
+/// by another graphics card), so the caller falls back to GDI.
+fn grab_dxgi(dev: &ID3D11Device, vx: i32, vy: i32, w: i32, h: i32) -> Option<Image> {
     unsafe {
-        let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        let w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-        let h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-        if w <= 0 || h <= 0 {
-            return None;
-        }
-        let screen = GetDC(None);
-        let mem = CreateCompatibleDC(Some(screen));
-        let bmp = CreateCompatibleBitmap(screen, w, h);
-        if bmp.is_invalid() {
-            let _ = DeleteDC(mem);
-            ReleaseDC(None, screen);
-            return None;
-        }
-        let old = SelectObject(mem, bmp.into());
-        let ok = BitBlt(mem, 0, 0, w, h, Some(screen), x, y, SRCCOPY | CAPTUREBLT).is_ok();
-        SelectObject(mem, old);
-        let mut px = Vec::new();
-        if ok {
-            let mut bi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let len = w as usize * h as usize * 4;
-            px = vec![0u8; len];
-            let lines = GetDIBits(mem, bmp, 0, h as u32, Some(px.as_mut_ptr() as *mut c_void), &mut bi, DIB_RGB_COLORS);
-            if lines == 0 {
-                px.clear();
-            } else {
-                for a in px.iter_mut().skip(3).step_by(4) {
-                    *a = 255;
+        let adapter = dev.cast::<IDXGIDevice>().ok()?.GetAdapter().ok()?;
+        let ctx = dev.GetImmediateContext().ok()?;
+        let mut outputs = Vec::new();
+        let mut i = 0;
+        while let Ok(out) = adapter.EnumOutputs(i) {
+            i += 1;
+            let d = out.GetDesc().ok()?;
+            if !d.AttachedToDesktop.as_bool() {
+                continue;
+            }
+            if d.Rotation != DXGI_MODE_ROTATION_IDENTITY && d.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED {
+                return None;
+            }
+            // HDR: GDI tones it down to SDR the way the README promises; keep that.
+            if let Ok(d1) = out.cast::<IDXGIOutput6>().and_then(|o| o.GetDesc1()) {
+                if d1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
+                    return None;
                 }
             }
+            outputs.push((out.cast::<IDXGIOutput1>().ok()?, d.DesktopCoordinates));
         }
+        // Every monitor must come from this graphics card, or some would be left black.
+        if outputs.is_empty() || outputs.len() != GetSystemMetrics(SM_CMONITORS) as usize {
+            return None;
+        }
+        let mut px = vec![0u8; w as usize * h as usize * 4];
+        let mut covered = 0usize;
+        for (out, r) in outputs {
+            let dup = out.DuplicateOutput(dev).ok()?;
+            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut res: Option<IDXGIResource> = None;
+            // The first frame of a new duplication is often empty (nothing presented yet); the
+            // compositor sends a full one a few milliseconds later. Give up after a short wait
+            // and use GDI.
+            for tries in 0.. {
+                if res.take().is_some() {
+                    let _ = dup.ReleaseFrame();
+                }
+                if tries == 4 {
+                    return None;
+                }
+                dup.AcquireNextFrame(50, &mut info, &mut res).ok()?;
+                if info.LastPresentTime != 0 {
+                    break;
+                }
+            }
+            let staged = (|| {
+                let tex: ID3D11Texture2D = res?.cast().ok()?;
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                tex.GetDesc(&mut desc);
+                let (tw, th) = (r.right - r.left, r.bottom - r.top);
+                if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || desc.Width as i32 != tw || desc.Height as i32 != th {
+                    return None;
+                }
+                let sdesc = D3D11_TEXTURE2D_DESC {
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    MiscFlags: 0,
+                    ..desc
+                };
+                let mut staging = None;
+                dev.CreateTexture2D(&sdesc, None, Some(&mut staging)).ok()?;
+                let staging = staging?;
+                ctx.CopyResource(&staging, &tex);
+                Some(staging)
+            })();
+            let _ = dup.ReleaseFrame();
+            let staging = staged?;
+            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+            ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map)).ok()?;
+            // This monitor's part of the virtual screen, clipped in case the layout just changed.
+            let (l, t) = ((r.left - vx).max(0), (r.top - vy).max(0));
+            let (rr, b) = ((r.right - vx).min(w), (r.bottom - vy).min(h));
+            if rr > l && b > t {
+                let (sx, sy) = (l - (r.left - vx), t - (r.top - vy));
+                let n = (rr - l) as usize * 4;
+                for row in 0..(b - t) as usize {
+                    let src = (map.pData as *const u8).add((sy as usize + row) * map.RowPitch as usize + sx as usize * 4);
+                    let dst = ((t as usize + row) * w as usize + l as usize) * 4;
+                    std::ptr::copy_nonoverlapping(src, px.as_mut_ptr().add(dst), n);
+                    // While the row is still in the cache, rather than a second pass over it all.
+                    set_opaque(&mut px[dst..dst + n]);
+                }
+                covered += n / 4 * (b - t) as usize;
+            }
+            ctx.Unmap(&staging, 0);
+        }
+        // Monitors of different sizes leave gaps in the virtual screen: black, like GDI's.
+        if covered < w as usize * h as usize {
+            set_opaque(&mut px);
+        }
+        Some(Image { w: w as u32, h: h as u32, px })
+    }
+}
+
+/// The classic way: BitBlt the screen into a bitmap whose pixels this process can read.
+fn grab_gdi(x: i32, y: i32, w: i32, h: i32) -> Option<Image> {
+    unsafe {
+        let bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // A DIB section rather than a screen-compatible bitmap: BitBlt writes straight into
+        // memory this process can read, with no GetDIBits copy afterwards.
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let bmp = CreateDIBSection(None, &bi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        let screen = GetDC(None);
+        let mem = CreateCompatibleDC(Some(screen));
+        let old = SelectObject(mem, bmp.into());
+        let ok = BitBlt(mem, 0, 0, w, h, Some(screen), x, y, SRCCOPY | CAPTUREBLT).is_ok();
+        let _ = GdiFlush();
+        let mut px = Vec::new();
+        if ok && !bits.is_null() {
+            px = std::slice::from_raw_parts(bits as *const u8, w as usize * h as usize * 4).to_vec();
+            set_opaque(&mut px);
+        }
+        SelectObject(mem, old);
         let _ = DeleteObject(bmp.into());
         let _ = DeleteDC(mem);
         ReleaseDC(None, screen);
-        if px.is_empty() {
-            return None;
-        }
-        Some(Shot { x, y, img: Image { w: w as u32, h: h as u32, px } })
+        (!px.is_empty()).then_some(Image { w: w as u32, h: h as u32, px })
     }
 }
 
@@ -262,6 +400,36 @@ pub fn work_area(r: RECT) -> Option<RECT> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The GPU grab must give the same picture as GDI. A clock or a blinking caret may change
+    /// between the two, so nearly every pixel, not every one, has to match.
+    #[test]
+    fn gpu_grab_matches_gdi() {
+        crate::overlay::warm_gpu_now();
+        let Some(dev) = crate::overlay::warm_device() else { return };
+        let Some(gdi) = grab_screen(None) else { return };
+        let (x, y, w, h) = unsafe {
+            (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN))
+        };
+        // Build machines and remote sessions may have no duplication: GDI is used there.
+        let Some(gpu) = grab_dxgi(&dev, x, y, w, h) else { return };
+        assert_eq!((gpu.w, gpu.h), (gdi.img.w, gdi.img.h));
+        let same = gpu.px.as_chunks::<4>().0.iter().zip(gdi.img.px.as_chunks::<4>().0).filter(|(a, b)| a == b).count();
+        let total = (gpu.w * gpu.h) as usize;
+        assert!(same * 100 >= total * 99, "only {same} of {total} pixels match");
+        assert!(gpu.px.iter().skip(3).step_by(4).all(|&a| a == 255));
+    }
+
+    #[test]
+    fn set_opaque_sets_every_alpha() {
+        for len in [0usize, 4, 8, 12, 400] {
+            let mut px = vec![7u8; len];
+            set_opaque(&mut px);
+            for (i, &b) in px.iter().enumerate() {
+                assert_eq!(b, if i % 4 == 3 { 255 } else { 7 });
+            }
+        }
+    }
 
     #[test]
     fn raw_image_round_trip_and_validation() {

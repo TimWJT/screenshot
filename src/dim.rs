@@ -82,16 +82,21 @@ mod tests {
     /// The dim window must not show up in the screenshot it's covering for.
     #[test]
     fn stays_out_of_the_screenshot() {
-        // Build machines may have no desktop to grab.
-        let Some(_) = crate::capture::grab_screen() else { return };
-        super::show();
-        let a = crate::capture::grab_screen().unwrap();
-        super::close();
-        let b = crate::capture::grab_screen().unwrap();
-        // Something on screen may change between the two grabs (a clock, a cursor blink), so
-        // compare overall brightness: a 45% black layer would cut it nearly in half.
-        let sum = |s: &crate::capture::Shot| s.img.px.iter().map(|&p| p as u64).sum::<u64>();
-        let (a, b) = (sum(&a), sum(&b));
-        assert!(a * 100 > b * 95, "screen was darkened in the grab: {a} vs {b}");
+        // Both ways of grabbing: GDI, and the GPU one when there's a graphics card.
+        crate::overlay::warm_gpu_now();
+        let dev = crate::overlay::warm_device();
+        for gpu in [None, dev.as_ref()] {
+            // Build machines may have no desktop to grab.
+            let Some(_) = crate::capture::grab_screen(gpu) else { return };
+            super::show();
+            let a = crate::capture::grab_screen(gpu).unwrap();
+            super::close();
+            let b = crate::capture::grab_screen(gpu).unwrap();
+            // Something on screen may change between the two grabs (a clock, a cursor blink), so
+            // compare overall brightness: a 45% black layer would cut it nearly in half.
+            let sum = |s: &crate::capture::Shot| s.img.px.iter().map(|&p| p as u64).sum::<u64>();
+            let (a, b) = (sum(&a), sum(&b));
+            assert!(a * 100 > b * 95, "screen was darkened in the grab (gpu: {}): {a} vs {b}", gpu.is_some());
+        }
     }
 }

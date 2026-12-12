@@ -50,7 +50,7 @@ Running `screenshot.exe` also starts a capture, and puts the app in the tray if 
 | **Delay** | Tray menu → *Capture after a delay* gives a 3, 5 or 10 second countdown, for menus and tooltips that close when you press a key. |
 | **Pick a colour** | Hold `C` to bring up the magnifier, then click a pixel to copy its hex code. Scroll while holding `C` to average a bigger square of pixels (3×3 up to 15×15), handy for noisy or anti-aliased spots. A "Copied #RRGGBB" label shows by the cursor, and you can click again to pick more. A quick tap of `C` copies whatever is under the cursor; before selecting, a tap also closes the screenshot. |
 | **Multi-monitor and high DPI** | Captures every monitor at full resolution. Toolbar and drawing sizes follow each monitor's scale. |
-| **What it can't capture** | It copies what's on screen the classic way (GDI), so video players and apps that block screen capture come out black, and on an HDR display bright highlights are toned down to normal (SDR) colours. |
+| **What it can't capture** | It copies what's on screen the way Windows lets apps do it, so video players and apps that block screen capture come out black, and on an HDR display bright highlights are toned down to normal (SDR) colours. |
 
 ## Keyboard
 

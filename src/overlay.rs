@@ -262,6 +262,12 @@ fn warm() {
     }
 }
 
+/// The graphics device the warm-up made, while it's still kept: the screen grab uses it.
+pub fn warm_device() -> Option<ID3D11Device> {
+    let p = WARM_DEVICE.load(Ordering::Acquire);
+    unsafe { ID3D11Device::from_raw_borrowed(&p).cloned() }
+}
+
 fn release_warm_device() {
     let p = WARM_DEVICE.swap(std::ptr::null_mut(), Ordering::AcqRel);
     if !p.is_null() {
@@ -324,6 +330,8 @@ const TIMER_TOAST: usize = 1;
 thread_local! {
     static OVERLAY: RefCell<Option<Overlay>> = const { RefCell::new(None) };
     static HIGH_SURROGATE: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
+    /// The editor's window and render target, made ahead of time by `prepare`.
+    static PREPARED: RefCell<Option<(HWND, ID2D1HwndRenderTarget)>> = const { RefCell::new(None) };
 }
 
 pub const CLASS: PCWSTR = w!("TimWJT.Screenshot.Overlay");
@@ -340,6 +348,59 @@ fn with<R: Default>(f: impl FnOnce(&mut Overlay) -> R) -> R {
     })
 }
 
+fn register_class() {
+    static REGISTERED: std::sync::Once = std::sync::Once::new();
+    REGISTERED.call_once(|| unsafe {
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(wndproc),
+            hInstance: hinstance(),
+            lpszClassName: CLASS,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+    });
+}
+
+/// A render target for `hwnd`, `w`×`h` pixels: on the GPU, or in software when the desktop is
+/// wider than the GPU allows.
+fn create_target(hwnd: HWND, w: u32, h: u32) -> Option<ID2D1HwndRenderTarget> {
+    let props = D2D1_RENDER_TARGET_PROPERTIES { dpiX: 96.0, dpiY: 96.0, ..Default::default() };
+    let hp = D2D1_HWND_RENDER_TARGET_PROPERTIES { hwnd, pixelSize: D2D_SIZE_U { width: w, height: h }, presentOptions: D2D1_PRESENT_OPTIONS_NONE };
+    gfx::with(|g| unsafe {
+        g.d2d
+            .CreateHwndRenderTarget(&props, &hp)
+            .ok()
+            .filter(|rt| rt.GetMaximumBitmapSize() >= w.max(h))
+            .or_else(|| {
+                let soft = D2D1_RENDER_TARGET_PROPERTIES { r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE, ..props };
+                g.d2d.CreateHwndRenderTarget(&soft, &hp).ok()
+            })
+    })
+}
+
+/// Make the editor's window and its GPU render target now, hidden and 1×1 so they hold next
+/// to no memory, for a standby process to use when it's woken: creating the render target is
+/// the slowest part of showing the editor (40+ ms), and resizing one is quick.
+pub fn prepare() {
+    if PREPARED.with(|p| p.borrow().is_some()) {
+        return;
+    }
+    register_class();
+    unsafe {
+        let Ok(hwnd) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, CLASS, w!("Screenshot"), WS_POPUP, 0, 0, 1, 1, None, None, Some(hinstance()), None) else {
+            return;
+        };
+        match create_target(hwnd, 1, 1) {
+            Some(rt) => PREPARED.with(|p| *p.borrow_mut() = Some((hwnd, rt))),
+            None => {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+    }
+}
+
 /// `select`, in the screenshot's coordinates (left, top, right, bottom), starts with that area
 /// selected, as when an earlier screenshot is opened again for editing. `pin` is the pinned
 /// screenshot being drawn on, if it's one: finishing puts the result back on that pin.
@@ -347,20 +408,8 @@ pub fn open(shot: Shot, full: bool, select: Option<(i32, i32, i32, i32)>, pin: O
     if is_open() {
         return;
     }
+    register_class();
     unsafe {
-        static REGISTERED: std::sync::Once = std::sync::Once::new();
-        REGISTERED.call_once(|| {
-            let wc = WNDCLASSEXW {
-                cbSize: size_of::<WNDCLASSEXW>() as u32,
-                style: CS_DBLCLKS,
-                lpfnWndProc: Some(wndproc),
-                hInstance: hinstance(),
-                lpszClassName: CLASS,
-                ..Default::default()
-            };
-            RegisterClassExW(&wc);
-        });
-
         let (ox, oy) = (shot.x, shot.y);
         let to_client = |r: RECT| IRect { l: r.left - ox, t: r.top - oy, r: r.right - ox, b: r.bottom - oy };
         let screen = IRect { l: 0, t: 0, r: shot.img.w as i32, b: shot.img.h as i32 };
@@ -375,26 +424,30 @@ pub fn open(shot: Shot, full: bool, select: Option<(i32, i32, i32, i32)>, pin: O
         let (mx, my) = (cur.x - ox, cur.y - oy);
         let cfg = settings::get();
 
-        let Ok(hwnd) = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-            CLASS,
-            w!("Screenshot"),
-            WS_POPUP,
-            ox,
-            oy,
-            shot.img.w as i32,
-            shot.img.h as i32,
-            None,
-            None,
-            Some(hinstance()),
-            None,
-        ) else {
-            return;
+        let (w, h) = (shot.img.w, shot.img.h);
+        // The window made ahead of time, moved over the desktop and its target resized to fit.
+        let prepared = PREPARED.with(|p| p.borrow_mut().take()).and_then(|(hwnd, rt)| {
+            if SetWindowPos(hwnd, Some(HWND_TOPMOST), ox, oy, w as i32, h as i32, SWP_NOACTIVATE).is_err() {
+                let _ = DestroyWindow(hwnd);
+                return None;
+            }
+            // Too wide for the GPU after all: keep the window, and paint makes a software target.
+            let fits = rt.Resize(&D2D_SIZE_U { width: w, height: h }).is_ok() && rt.GetMaximumBitmapSize() >= w.max(h);
+            Some((hwnd, fits.then_some(rt)))
+        });
+        let (hwnd, rt) = match prepared {
+            Some(p) => p,
+            None => {
+                let Ok(hwnd) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, CLASS, w!("Screenshot"), WS_POPUP, ox, oy, w as i32, h as i32, None, None, Some(hinstance()), None) else {
+                    return;
+                };
+                (hwnd, None)
+            }
         };
 
         let mut o = Overlay {
             hwnd,
-            rt: None,
+            rt,
             gdi: None,
             tiles: Vec::new(),
             shot,
@@ -445,9 +498,11 @@ pub fn open(shot: Shot, full: bool, select: Option<(i32, i32, i32, i32)>, pin: O
         OVERLAY.with(|cell| *cell.borrow_mut() = Some(o));
         OVERLAY_HWND.store(hwnd.0, Ordering::Release);
 
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        crate::util::force_foreground(hwnd);
+        // Shown without taking the focus, and drawn, before taking it: taking the focus waits
+        // for the app that had it to let go, and that shouldn't hold up the first frame.
+        let _ = ShowWindow(hwnd, SW_SHOWNA);
         let _ = windows::Win32::Graphics::Gdi::UpdateWindow(hwnd);
+        crate::util::force_foreground(hwnd);
     }
 }
 
@@ -520,9 +575,11 @@ fn run(act: Act) {
             close();
             // After closing, so a "could not save" message isn't hidden behind the editor.
             let saved = crate::autosave(&img);
-            // Kept for the notification, which opens it again for editing when clicked.
-            let _ = img.write_raw(&capture::last_copy_path());
             crate::notify_copied(saved.as_deref());
+            // Kept for the notification, which opens it again for editing when clicked. Written
+            // after asking for it, so it doesn't hold the notification back; the file is there
+            // long before anyone can click it.
+            let _ = img.write_raw(&capture::last_copy_path());
             put_back(target, img);
         }
         Act::Save => {
@@ -1632,32 +1689,16 @@ impl Overlay {
     // ---- painting ------------------------------------------------------------------------
 
     fn ensure_target(&mut self) -> Option<()> {
-        if self.rt.is_some() {
-            return Some(());
+        if self.rt.is_none() {
+            self.rt = Some(create_target(self.hwnd, self.shot.img.w, self.shot.img.h)?);
+            self.tiles.clear();
         }
-        let props = D2D1_RENDER_TARGET_PROPERTIES { dpiX: 96.0, dpiY: 96.0, ..Default::default() };
-        let hp = D2D1_HWND_RENDER_TARGET_PROPERTIES {
-            hwnd: self.hwnd,
-            pixelSize: D2D_SIZE_U { width: self.shot.img.w, height: self.shot.img.h },
-            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
-        };
-        let side = self.shot.img.w.max(self.shot.img.h);
-        let rt = gfx::with(|g| unsafe {
-            // A desktop wider than the GPU allows can't have a hardware target; use software then.
-            g.d2d
-                .CreateHwndRenderTarget(&props, &hp)
-                .ok()
-                .filter(|rt| rt.GetMaximumBitmapSize() >= side)
-                .or_else(|| {
-                    let soft = D2D1_RENDER_TARGET_PROPERTIES { r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE, ..props };
-                    g.d2d.CreateHwndRenderTarget(&soft, &hp).ok()
-                })
-        })?;
-        let img = &self.shot.img;
-        self.tiles = gfx::tiles_of(&rt, img, 0, 0, img.w, img.h);
-        self.rt = Some(rt);
-        self.gdi = None;
-        release_warm_device();
+        if self.tiles.is_empty() {
+            let img = &self.shot.img;
+            self.tiles = gfx::tiles_of(self.rt.as_ref()?, img, 0, 0, img.w, img.h);
+            self.gdi = None;
+            release_warm_device();
+        }
         Some(())
     }
 
@@ -2412,6 +2453,82 @@ mod tests {
         o.hover = Some(IRect { l: 300, t: 200, r: 1700, b: 1000 });
         o.hot = None;
         render(&mut o, "scene-pick");
+    }
+
+    /// Times each step of a capture on the real screen. Run with:
+    /// cargo test --release bench_capture -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_capture() {
+        use std::time::Instant;
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        }
+        fn time<R>(name: &str, n: usize, mut f: impl FnMut() -> R) -> R {
+            let mut ms: Vec<f64> = Vec::new();
+            let mut last = None;
+            for _ in 0..n {
+                let t = Instant::now();
+                last = Some(f());
+                ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!("BENCH {name:<28} median {:>8.3} ms   min {:>8.3} ms", ms[ms.len() / 2], ms[0]);
+            last.unwrap()
+        }
+        let t0 = Instant::now();
+        warm_gpu_now();
+        println!("BENCH {:<28} once   {:>8.3} ms", "warm_gpu (D3D11 device)", t0.elapsed().as_secs_f64() * 1000.0);
+        let dev = warm_device();
+        println!("BENCH gpu device: {}", dev.is_some());
+        time("grab_screen GDI", 9, || capture::grab_screen(None).unwrap());
+        let shot = time("grab_screen", 15, || capture::grab_screen(dev.as_ref()).unwrap());
+        println!("BENCH screen {}x{}", shot.img.w, shot.img.h);
+        time("window_rects + monitors", 15, || (capture::window_rects(), capture::monitors()));
+        time("GdiShot::new (no standby)", 9, || GdiShot::new(&shot.img));
+        let (w, h) = (shot.img.w, shot.img.h);
+
+        // A hidden window the size of the desktop, as the editor has, to time real frames.
+        let hwnd = unsafe {
+            open(Shot { x: shot.x, y: shot.y, img: shot.img.clone() }, false, Some((100, 100, 900, 700)), None);
+            let h = HWND(OVERLAY_HWND.load(Ordering::Acquire));
+            let _ = ShowWindow(h, SW_HIDE);
+            h
+        };
+        assert!(!hwnd.is_invalid());
+        let first = Instant::now();
+        with(|o| {
+            o.gdi = None;
+            o.paint()
+        });
+        println!("BENCH {:<28} once   {:>8.3} ms", "first frame (target+upload)", first.elapsed().as_secs_f64() * 1000.0);
+        time("frame: region picked", 60, || with(|o| o.paint()));
+        with(|o| {
+            o.region = None;
+            o.magnifier = true;
+        });
+        time("frame: picking + magnifier", 60, || {
+            with(|o| {
+                o.mx = (o.mx + 7) % w as i32;
+                o.my = (o.my + 5) % h as i32;
+                o.update_hover();
+                o.paint()
+            })
+        });
+        with(|o| o.region = Some(IRect { l: 0, t: 0, r: w as i32, b: h as i32 }));
+        let img = time("export full (no drawings)", 15, || with(|o| o.export()).unwrap());
+        with(|o| o.annots = vec![rect(100.0, 100.0), rect(300.0, 300.0)]);
+        time("export full (2 shapes)", 9, || with(|o| o.export()).unwrap());
+        close();
+        time("scale_image 50%", 5, || gfx::scale_image(&img, 50).unwrap());
+        let dir = std::env::temp_dir().join(format!("ss-bench-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        time("write_raw (last copy)", 9, || img.write_raw(&dir.join("last.bin")).unwrap());
+        time("read_raw", 9, || Image::read_raw(&dir.join("last.bin")).unwrap());
+        time("save PNG", 5, || gfx::save_image(&img, &dir.join("s.png")).unwrap());
+        println!("BENCH PNG size {} KB", std::fs::metadata(dir.join("s.png")).unwrap().len() / 1024);
+        time("save JPEG", 5, || gfx::save_image(&img, &dir.join("s.jpg")).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A drag keeps both the pixel it started on and the one it ended on, either way round.

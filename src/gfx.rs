@@ -207,9 +207,7 @@ pub fn render_image(w: u32, h: u32, draw: impl FnOnce(&ID2D1RenderTarget)) -> Op
         drop(rt);
         let mut px = vec![0u8; w as usize * h as usize * 4];
         bmp.CopyPixels(std::ptr::null(), w * 4, &mut px).ok()?;
-        for a in px.iter_mut().skip(3).step_by(4) {
-            *a = 255;
-        }
+        crate::capture::set_opaque(&mut px);
         Some(Image { w, h, px })
     })
 }
@@ -270,9 +268,7 @@ pub fn scale_image(img: &Image, pct: u32) -> Option<Image> {
         scaler.Initialize(&src, w, h, WICBitmapInterpolationModeHighQualityCubic).ok()?;
         let mut px = vec![0u8; w as usize * h as usize * 4];
         scaler.CopyPixels(std::ptr::null(), w * 4, &mut px).ok()?;
-        for a in px.iter_mut().skip(3).step_by(4) {
-            *a = 255;
-        }
+        crate::capture::set_opaque(&mut px);
         Some(Image { w, h, px })
     })
 }
