@@ -2,7 +2,7 @@
 
 A tiny screenshot tool for Windows. Press a key, drag a box, draw on it, paste it anywhere.
 
-One 550 KB exe with no runtime and no installer required. It sits in the tray and does nothing until you press the shortcut. The tray part uses about 2 MB of memory, plus about 50 MB for a capture process kept ready so the editor opens at once.
+One 550 KB exe with no runtime and no installer required. It sits in the tray and does nothing until you press the shortcut. The tray part uses about 2 MB of memory; nothing else is kept running between captures.
 
 ## Download
 
@@ -126,7 +126,7 @@ screenshot.exe --quit       close the tray app, pinned screenshots and any open 
 ## Why it's light
 
 - Pure Rust against the Win32 API. Drawing uses Direct2D and DirectWrite, images go through WIC, so everything it needs ships with Windows.
-- The tray process only handles the shortcut, the tray icon and settings. Each capture runs in a short-lived second process that exits when you're done. Direct2D and the graphics driver hold on to over 100 MB after drawing a full-screen image and only give it back when the process exits, so this keeps the always-running part at about 2 MB. The next capture process is started ahead of time and waits with the graphics driver already started (about 50 MB more; starting the driver takes up to two seconds on some laptops), so pressing the shortcut only has to wake it. It greys the screen out at once with a see-through window that Windows keeps out of screen captures, so the screenshot taken underneath is unaffected. If it wasn't ready, the first frame is drawn with plain GDI while the graphics driver starts up on another thread, then Direct2D takes over.
+- The tray process only handles the shortcut, the tray icon and settings. Each capture runs in a short-lived second process that exits when you're done. Direct2D and the graphics driver hold on to over 100 MB after drawing a full-screen image and only give it back when the process exits, so this keeps the always-running part at about 2 MB. Nothing is started ahead of time, so no memory is held between captures. The capture process greys the screen out at once with a see-through window that Windows keeps out of screen captures, so the screenshot taken underneath is unaffected. If the graphics driver isn't ready yet, the first frame is drawn with plain GDI while the graphics driver starts up on another thread, then Direct2D takes over.
 
 ## Build from source
 

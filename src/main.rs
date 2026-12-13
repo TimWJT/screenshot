@@ -39,6 +39,7 @@ const TIMER_CAPTURE: usize = 1;
 const TIMER_TRAY: usize = 2;
 const TIMER_UPDATE: usize = 4;
 const TIMER_INSTALL: usize = 5;
+const TIMER_EDIT_LAST: usize = 6;
 const HK_MAIN: i32 = 1;
 const HK_PRTSC: i32 = 2;
 const COPYDATA_ARGS: usize = 0x5353;
@@ -48,6 +49,8 @@ const COPYDATA_PIN: usize = 0x5356;
 const COPYDATA_COLOR: usize = 0x5357;
 const COPYDATA_REPIN: usize = 0x5358;
 const COPYDATA_UNLOCK_PIN: usize = 0x5359;
+/// As COPYDATA_COPIED, but the screenshot couldn't be kept, so the notification doesn't offer to edit it.
+const COPYDATA_COPIED_PLAIN: usize = 0x535A;
 
 const CMD_REGION: usize = 1;
 const CMD_FULL: usize = 2;
@@ -74,6 +77,8 @@ thread_local! {
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
     static LAST_LAUNCH: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
     static TRAY_TRIES: Cell<u32> = const { Cell::new(0) };
+    /// How many times a click on the "copied" notification has waited for a capture to finish.
+    static EDIT_TRIES: Cell<u32> = const { Cell::new(0) };
     /// The file the last "saved" notification was about, opened when it's clicked.
     static LAST_SAVED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     /// A newer release than this one, once a check has found it.
@@ -107,11 +112,8 @@ pub fn error_box(owner: HWND, text: &str) {
 pub fn save_to_folder(img: &Image) -> Result<std::path::PathBuf, String> {
     let dir = settings::get().save_path();
     let _ = std::fs::create_dir_all(&dir);
-    let path = util::unique_path(&dir, &util::timestamp_name(), "png");
-    match gfx::save_image(img, &path) {
-        Ok(()) => Ok(path),
-        Err(e) => Err(format!("Could not save {}\n\n{e}", path.display())),
-    }
+    let stem = util::timestamp_name();
+    gfx::save_new_image(img, &dir, &stem).map_err(|e| format!("Could not save {}\n\n{e}", dir.join(format!("{stem}.png")).display()))
 }
 
 /// When "also save every copied screenshot" is on, drop a PNG in the save folder.
@@ -128,8 +130,36 @@ pub fn notify_saved(path: &std::path::Path) {
 }
 
 /// Have the tray app say a screenshot is on the clipboard, and where it was saved too, if it was.
-pub fn notify_copied(saved: Option<&std::path::Path>) {
-    send_to_tray(COPYDATA_COPIED, &saved.map(|p| p.to_string_lossy()).unwrap_or_default());
+/// `editable` when it's in `capture::last_copy_path`, so clicking the notification can open it.
+pub fn notify_copied(saved: Option<&std::path::Path>, editable: bool) {
+    let kind = if editable { COPYDATA_COPIED } else { COPYDATA_COPIED_PLAIN };
+    send_to_tray(kind, &saved.map(|p| p.to_string_lossy()).unwrap_or_default());
+}
+
+/// What goes on the clipboard for `img`: None for its own size, or a copy at the size Settings
+/// asks for. An error, ready to show, if resizing failed, rather than quietly copying full size.
+pub fn copy_size(img: &Image) -> Result<Option<Image>, String> {
+    let pct = settings::get().copy_scale;
+    if pct == 100 {
+        return Ok(None);
+    }
+    gfx::scale_image(img, pct).map(Some).ok_or_else(|| {
+        format!("Could not resize the screenshot to {pct}% for copying, so nothing was copied.\n\nTry again, or set the copy size back to 100% in Settings.")
+    })
+}
+
+/// Once `img` is on the clipboard, from the editor or a pin: save it full size if Settings says
+/// to, keep it for the notification, then show the notification. The file is written first, so
+/// clicking the notification can never find it missing or open the screenshot before it.
+pub fn after_copy(img: &Image) {
+    let saved = autosave(img);
+    let path = capture::last_copy_path();
+    let kept = img.write_raw(&path).is_ok();
+    if !kept {
+        // Don't let an earlier screenshot be opened in this one's place.
+        let _ = std::fs::remove_file(&path);
+    }
+    notify_copied(saved.as_deref(), kept);
 }
 
 /// Have the tray app say a colour's hex code is on the clipboard.
@@ -321,11 +351,26 @@ fn capture_now(full: bool, flush: bool) {
     }
 }
 
-/// Open the last copied screenshot in a new editor, unless one is already open.
+/// Open the last copied screenshot in a new editor, unless one is already open. Clicked just
+/// after a capture was launched, while that one may still be starting or finishing, it waits
+/// for it (`TIMER_EDIT_LAST`) rather than dropping the click.
 fn edit_last_copy() {
-    if capture_busy() {
+    if overlay::any_shown() {
+        EDIT_TRIES.with(|t| t.set(0));
         return;
     }
+    if capture_busy() {
+        let tries = EDIT_TRIES.with(|t| t.replace(t.get() + 1));
+        if tries < 20 {
+            unsafe {
+                SetTimer(Some(main_hwnd()), TIMER_EDIT_LAST, 100, None);
+            }
+        } else {
+            EDIT_TRIES.with(|t| t.set(0));
+        }
+        return;
+    }
+    EDIT_TRIES.with(|t| t.set(0));
     unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
     }
@@ -428,18 +473,38 @@ fn run_capture(full: bool) {
 /// or centred under the mouse. `pin` is the pin it came from, if it did.
 fn run_capture_with(full: bool, edit: Option<(Image, Option<(i32, i32)>)>, pin: Option<isize>) {
     unsafe {
-        // One editor at a time, even if two captures were started in quick succession.
-        let Ok(busy) = CreateMutexW(None, false, w!("TimWJT.Screenshot.Overlay")) else { return };
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            let _ = CloseHandle(busy);
-            return;
+        // One editor at a time, even if two captures were started in quick succession. Opening
+        // the last copy again waits a little for the editor that copied it, which can still be
+        // saving after its window has closed.
+        let waits = if edit.is_some() && pin.is_none() { 60 } else { 0 };
+        let mut busy = None;
+        for i in 0..=waits {
+            let Ok(h) = CreateMutexW(None, false, w!("TimWJT.Screenshot.Overlay")) else { return };
+            if GetLastError() != ERROR_ALREADY_EXISTS {
+                busy = Some(h);
+                break;
+            }
+            let _ = CloseHandle(h);
+            if i < waits {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
         }
+        let Some(busy) = busy else { return };
         let mut busy = Some(busy);
         // Grey the screen out right away; the editor takes a few frames more to show.
         dim::show();
         overlay::warm_gpu();
         settings::load();
         match capture::grab_screen(overlay::warm_device().as_ref()) {
+            Some(shot) if edit.as_ref().is_some_and(|(img, _)| !shot.fits(img)) => {
+                // Laid over the screen, the part past the edge would be lost for good. The pin,
+                // if it came from one, comes back unchanged when this process exits.
+                dim::close();
+                if let Some(b) = busy.take() {
+                    let _ = CloseHandle(b);
+                }
+                error_box(HWND::default(), "This screenshot is bigger than your screen, so it can't be drawn on without cutting part of it off. It hasn't been changed.");
+            }
             Some(mut shot) => {
                 let fresh = edit.is_none();
                 let select = edit.map(|(img, at)| match at {
@@ -1054,6 +1119,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     // A "Screenshot copied" notification: open it in the editor again.
                     else if COPY_BALLOON.with(|c| c.replace(false)) {
                         LAST_SAVED.with(|s| s.borrow_mut().take());
+                        EDIT_TRIES.with(|t| t.set(0));
                         edit_last_copy();
                     }
                     // A "Screenshot saved" notification: show the file in its folder.
@@ -1068,6 +1134,11 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_TIMER if wp.0 == TIMER_CAPTURE => {
             let _ = KillTimer(Some(hwnd), TIMER_CAPTURE);
             capture_now(PENDING_FULL.with(|p| p.get()), true);
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_EDIT_LAST => {
+            let _ = KillTimer(Some(hwnd), TIMER_EDIT_LAST);
+            edit_last_copy();
             LRESULT(0)
         }
         WM_TIMER if wp.0 == TIMER_UPDATE => {
@@ -1134,6 +1205,14 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     tray_balloon("Screenshot copied and saved", &format!("Saved as {name}.\nClick here to edit it."));
                     COPY_BALLOON.with(|c| c.set(true));
+                }
+                COPYDATA_COPIED_PLAIN => {
+                    let path = text();
+                    if !path.is_empty() && is_safe_local_path(&path) {
+                        saved_balloon("Screenshot copied and saved", path);
+                    } else {
+                        tray_balloon("Screenshot copied", "Paste it anywhere with Ctrl+V.");
+                    }
                 }
                 COPYDATA_COLOR => tray_balloon(&format!("Copied {}", text()), "Paste the colour code anywhere with Ctrl+V."),
                 COPYDATA_PIN => match read_pin(bytes) {

@@ -541,21 +541,19 @@ fn run(act: Act) {
         Act::Close => close(),
         Act::Copy => {
             let Some((hwnd, img)) = exported() else { return };
-            let pct = settings::get().copy_scale;
-            let scaled = if pct == 100 { None } else { gfx::scale_image(&img, pct) };
+            // Keep the editor open on either failure so the capture isn't lost.
+            let scaled = match crate::copy_size(&img) {
+                Ok(s) => s,
+                Err(msg) => return crate::error_box(hwnd, &msg),
+            };
             if !gfx::copy_image(hwnd, scaled.as_ref().unwrap_or(&img)) {
-                // Keep the editor open so the capture isn't lost.
                 crate::error_box(hwnd, "Could not copy to the clipboard. Another app may be using it; try again.");
                 return;
             }
+            drop(scaled);
             close();
             // After closing, so a "could not save" message isn't hidden behind the editor.
-            let saved = crate::autosave(&img);
-            crate::notify_copied(saved.as_deref());
-            // Kept for the notification, which opens it again for editing when clicked. Written
-            // after asking for it, so it doesn't hold the notification back; the file is there
-            // long before anyone can click it.
-            let _ = img.write_raw(&capture::last_copy_path());
+            crate::after_copy(&img);
             put_back(target, img);
         }
         Act::Save => {
@@ -2613,6 +2611,39 @@ mod tests {
         assert_eq!(&bytes[1..4], b"PNG");
         assert!(!dir.join(format!("shot.png.{}.tmp", std::process::id())).exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Automatic saves never replace a file: two saves with the same name both survive, and a
+    /// name that's already taken (even by another save part-way through) is skipped.
+    #[test]
+    fn automatic_saves_never_replace() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        }
+        let dir = std::env::temp_dir().join(format!("ss-autosave-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("shot.png"), b"someone else's").unwrap();
+        let a = Image { w: 4, h: 3, px: vec![10; 48] };
+        let b = Image { w: 5, h: 2, px: vec![90; 40] };
+        let pa = gfx::save_new_image(&a, &dir, "shot").unwrap();
+        let pb = gfx::save_new_image(&b, &dir, "shot").unwrap();
+        assert_eq!(pa, dir.join("shot (2).png"));
+        assert_eq!(pb, dir.join("shot (3).png"));
+        assert_eq!(std::fs::read(dir.join("shot.png")).unwrap(), b"someone else's");
+        for p in [&pa, &pb] {
+            assert_eq!(&std::fs::read(p).unwrap()[1..4], b"PNG");
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "no temporary files left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A resize too big to hold fails rather than copying the original size.
+    #[test]
+    fn oversized_resize_fails() {
+        // Pixels are never read: the size check comes first.
+        let huge = Image { w: 6000, h: 6000, px: Vec::new() };
+        assert!(gfx::scale_image(&huge, 200).is_none());
     }
 
     /// Cropping gives the same pixels as drawing through Direct2D, and copies resize.

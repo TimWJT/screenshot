@@ -219,7 +219,39 @@ pub fn save_image(img: &Image, path: &Path) -> Result<()> {
     tmp.push(format!(".{}.tmp", std::process::id()));
     let tmp = std::path::PathBuf::from(tmp);
     let written = encode_image(img, path, &tmp);
-    let done = written.and_then(|()| std::fs::rename(&tmp, path).map_err(|e| windows::core::Error::new(windows::core::HRESULT::from_win32(e.raw_os_error().unwrap_or(0) as u32), e.to_string())));
+    let done = written.and_then(|()| std::fs::rename(&tmp, path).map_err(io_err));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
+}
+
+fn io_err(e: std::io::Error) -> windows::core::Error {
+    windows::core::Error::new(windows::core::HRESULT::from_win32(e.raw_os_error().unwrap_or(0) as u32), e.to_string())
+}
+
+/// Write `img` as a new PNG in `dir`, named `stem.png`, or `stem (2).png` and so on if that's
+/// taken. Never replaces a file, even one another save picked the same name for a moment ago:
+/// the name is claimed with an empty file that only this save can create, then filled.
+pub fn save_new_image(img: &Image, dir: &Path, stem: &str) -> Result<std::path::PathBuf> {
+    let tmp = dir.join(format!("{stem}.png.{}.tmp", std::process::id()));
+    let done = encode_image(img, Path::new("new.png"), &tmp).and_then(|()| {
+        let mut n = 1;
+        loop {
+            let path = if n == 1 { dir.join(format!("{stem}.png")) } else { dir.join(format!("{stem} ({n}).png")) };
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(claimed) => {
+                    drop(claimed);
+                    return std::fs::rename(&tmp, &path).map(|()| path.clone()).map_err(|e| {
+                        let _ = std::fs::remove_file(&path);
+                        io_err(e)
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 10_000 => n += 1,
+                Err(e) => return Err(io_err(e)),
+            }
+        }
+    });
     if done.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -258,19 +290,24 @@ fn encode_image(img: &Image, path: &Path, out: &Path) -> Result<()> {
     }
 }
 
-/// `img` resized to `pct` percent, smoothly.
+/// `img` resized to `pct` percent, smoothly. Its own imaging factory rather than `with`'s, so
+/// copying from a pin doesn't bring Direct2D into the tray app.
 pub fn scale_image(img: &Image, pct: u32) -> Option<Image> {
-    let w = (img.w * pct / 100).max(1);
-    let h = (img.h * pct / 100).max(1);
-    with(|g| unsafe {
-        let src = g.wic.CreateBitmapFromMemory(img.w, img.h, &GUID_WICPixelFormat32bppBGR, img.w * 4, &img.px).ok()?;
-        let scaler = g.wic.CreateBitmapScaler().ok()?;
+    let w = (img.w as u64 * pct as u64 / 100).max(1) as u32;
+    let h = (img.h as u64 * pct as u64 / 100).max(1) as u32;
+    if w as u64 * h as u64 * 4 > crate::capture::MAX_RAW_BYTES {
+        return None;
+    }
+    unsafe {
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let src = wic.CreateBitmapFromMemory(img.w, img.h, &GUID_WICPixelFormat32bppBGR, img.w * 4, &img.px).ok()?;
+        let scaler = wic.CreateBitmapScaler().ok()?;
         scaler.Initialize(&src, w, h, WICBitmapInterpolationModeHighQualityCubic).ok()?;
         let mut px = vec![0u8; w as usize * h as usize * 4];
         scaler.CopyPixels(std::ptr::null(), w * 4, &mut px).ok()?;
         crate::capture::set_opaque(&mut px);
         Some(Image { w, h, px })
-    })
+    }
 }
 
 pub fn copy_image(owner: HWND, img: &Image) -> bool {
@@ -368,9 +405,10 @@ pub fn paste_text(owner: HWND) -> Option<String> {
     }
 }
 
-/// Largest clipboard image `paste_image` takes, in bytes of pixels (as `capture::MAX_RAW_BYTES`):
-/// beyond that the allocation could fail, and with `panic = "abort"` that closes the window.
-const MAX_PASTE_BYTES: u64 = 256 << 20;
+/// Largest clipboard image `paste_image` takes, in bytes of pixels: beyond that the allocation
+/// could fail, and with `panic = "abort"` that closes the window. The same as the raw temp files
+/// hold, so a pasted image can always be pinned, copied and opened again.
+const MAX_PASTE_BYTES: u64 = crate::capture::MAX_RAW_BYTES;
 
 /// Read an image from the clipboard, if one is there. A 32-bit `CF_DIBV5`/`CF_DIB` (browsers,
 /// Discord) is read directly so see-through parts come out white rather than black; anything else

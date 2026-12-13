@@ -73,6 +73,12 @@ pub struct Shot {
 }
 
 impl Shot {
+    /// Does `img` fit on the captured screen whole? One that doesn't can't be drawn on: laying it
+    /// over the screen would cut off whatever hangs past the edge.
+    pub fn fits(&self, img: &Image) -> bool {
+        img.w <= self.img.w && img.h <= self.img.h
+    }
+
     /// Lay `img` over the screenshot, centred in the work area of the monitor under (cx, cy)
     /// (screen coordinates), and keep it on the captured screen. Returns where it went, in the
     /// screenshot's own coordinates (left, top, right, bottom).
@@ -113,12 +119,22 @@ pub fn pin_edit_path(pin: isize) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("Screenshot_pin_{pin:x}.bin"))
 }
 
-/// Cap raw temp-file reads (256 MiB, well above a dual-4K capture) to prevent unbounded allocation.
-const MAX_RAW_BYTES: u64 = 256 << 20;
+/// Largest image, in bytes of pixels, kept in a raw temp file or taken from the clipboard (256 MiB,
+/// well above a dual-4K capture), so no allocation is unbounded. The 8-byte header is on top.
+pub const MAX_RAW_BYTES: u64 = 256 << 20;
+
+/// Can a raw temp file of `len` bytes (header included) hold an image within `MAX_RAW_BYTES`?
+fn raw_len_ok(len: u64) -> bool {
+    len >= 8 && len - 8 <= MAX_RAW_BYTES
+}
 
 impl Image {
     pub fn write_raw(&self, path: &std::path::Path) -> std::io::Result<()> {
         use std::io::Write;
+        // Never write a file `read_raw` would refuse, which would look like a lost screenshot.
+        if self.px.len() as u64 > MAX_RAW_BYTES {
+            return Err(std::io::Error::other("image too large"));
+        }
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(format!(".{}.tmp", std::process::id()));
         let tmp = std::path::PathBuf::from(tmp);
@@ -138,7 +154,7 @@ impl Image {
         use std::io::Read;
         let mut f = std::fs::File::open(path).ok()?;
         let len = f.metadata().ok()?.len();
-        if len > MAX_RAW_BYTES {
+        if !raw_len_ok(len) {
             return None;
         }
         let mut head = [0u8; 8];
@@ -400,6 +416,28 @@ pub fn work_area(r: RECT) -> Option<RECT> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn solid(w: u32, h: u32) -> Image {
+        Image { w, h, px: vec![255; w as usize * h as usize * 4] }
+    }
+
+    #[test]
+    fn only_images_that_fit_are_drawn_on() {
+        let shot = Shot { x: 0, y: 0, img: solid(800, 600) };
+        assert!(shot.fits(&solid(800, 600)));
+        assert!(shot.fits(&solid(10, 10)));
+        assert!(!shot.fits(&solid(1200, 900)));
+        assert!(!shot.fits(&solid(801, 10)));
+        assert!(!shot.fits(&solid(10, 601)));
+    }
+
+    /// An 8192 x 8192 image is exactly MAX_RAW_BYTES of pixels; its header must not push it over.
+    #[test]
+    fn raw_limit_counts_pixels_not_header() {
+        assert!(raw_len_ok(8 + 8192 * 8192 * 4));
+        assert!(!raw_len_ok(8 + 8192 * 8192 * 4 + 1));
+        assert!(!raw_len_ok(7));
+    }
 
     /// The GPU grab must give the same picture as GDI. A clock or a blinking caret may change
     /// between the two, so nearly every pixel, not every one, has to match. A playing video

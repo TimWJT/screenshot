@@ -411,6 +411,16 @@ unsafe fn start_edit(hwnd: HWND) {
         }
         return;
     }
+    // Checked here too, before the pin is hidden, so it can say so without a flash. The
+    // editor checks again against what it actually captured.
+    let screen = {
+        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN};
+        (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN))
+    };
+    if with_pin(hwnd, |p| p.img.w as i64 > screen.0 as i64 || p.img.h as i64 > screen.1 as i64) == Some(true) {
+        crate::error_box(hwnd, "This screenshot is bigger than your screen, so it can't be drawn on without cutting part of it off. It hasn't been changed.");
+        return;
+    }
     let Some(img) = with_pin(hwnd, |p| p.editing.is_none().then(|| p.img.clone())).flatten() else { return };
     let id = hwnd.0 as isize;
     let path = crate::capture::pin_edit_path(id);
@@ -464,13 +474,31 @@ pub fn replace(id: isize, img: Image, x: i32, y: i32) {
     }
 }
 
+/// The zoom after `steps` wheel notches from `zoom`: 10% a notch, or 3% with Shift. Passing
+/// through actual size stops there, so it's easy to get back to; leaving it always works.
+fn next_zoom(zoom: f32, steps: i32, fine: bool) -> f32 {
+    let step = if fine { 1.03f32 } else { 1.1f32 };
+    let z = (zoom * step.powi(steps)).clamp(0.1, 8.0);
+    let crossed = (zoom < 1.0 && z > 1.0) || (zoom > 1.0 && z < 1.0);
+    if crossed || (z - 1.0).abs() < 0.001 {
+        1.0
+    } else {
+        z
+    }
+}
+
 unsafe fn command(hwnd: HWND, cmd: usize) {
     match cmd {
         CMD_COPY => {
             let Some(img) = with_pin(hwnd, |p| p.img.clone()) else { return };
-            if gfx::copy_image(hwnd, &img) {
-                let _ = img.write_raw(&crate::capture::last_copy_path());
-                crate::notify_copied(None);
+            // The same size and autosave as copying from the editor.
+            let scaled = match crate::copy_size(&img) {
+                Ok(s) => s,
+                Err(msg) => return crate::error_box(hwnd, &msg),
+            };
+            if gfx::copy_image(hwnd, scaled.as_ref().unwrap_or(&img)) {
+                drop(scaled);
+                crate::after_copy(&img);
             } else {
                 crate::error_box(hwnd, "Could not copy to the clipboard. Another app may be using it; try again.");
             }
@@ -689,11 +717,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     Some((Some(p.alpha), None))
                 } else {
                     let old = p.zoom;
-                    let step = if shift { 1.03f32 } else { 1.1f32 };
-                    p.zoom = (p.zoom * step.powi(steps)).clamp(0.1, 8.0);
-                    if (p.zoom - 1.0).abs() < 0.04 {
-                        p.zoom = 1.0;
-                    }
+                    p.zoom = next_zoom(old, steps, shift);
                     // Already as big or small as it goes: nothing to move or repaint.
                     (p.zoom != old).then_some((None, Some((p.img.w, p.img.h, p.zoom))))
                 }
@@ -821,5 +845,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_zoom;
+
+    /// One fine (Shift) notch leaves actual size either way, and passing back through it stops there.
+    #[test]
+    fn fine_zoom_leaves_actual_size() {
+        assert!((next_zoom(1.0, 1, true) - 1.03).abs() < 1e-5);
+        assert!((next_zoom(1.0, -1, true) - 1.0 / 1.03).abs() < 1e-5);
+        assert!((next_zoom(1.0, 1, false) - 1.1).abs() < 1e-5);
+        assert_eq!(next_zoom(1.03, -1, true), 1.0);
+        assert_eq!(next_zoom(0.95, 1, false), 1.0);
+        assert_eq!(next_zoom(1.05, -1, false), 1.0);
+        let mut z = 1.0;
+        for _ in 0..5 {
+            z = next_zoom(z, 1, true);
+        }
+        assert!(z > 1.15);
+        assert_eq!(next_zoom(8.0, 1, false), 8.0);
+        assert_eq!(next_zoom(0.1, -1, false), 0.1);
     }
 }

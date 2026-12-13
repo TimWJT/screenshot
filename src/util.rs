@@ -78,17 +78,6 @@ pub fn can_exclude_from_capture() -> bool {
     unsafe { GetVersionExW(&mut v) }.is_ok() && (v.dwMajorVersion, v.dwBuildNumber) >= (10, 19041)
 }
 
-/// A file name in `dir` that does not exist yet.
-pub fn unique_path(dir: &std::path::Path, stem: &str, ext: &str) -> PathBuf {
-    let mut p = dir.join(format!("{stem}.{ext}"));
-    let mut n = 2;
-    while p.exists() {
-        p = dir.join(format!("{stem} ({n}).{ext}"));
-        n += 1;
-    }
-    p
-}
-
 /// Bring `hwnd` to the front with keyboard focus, even when another app is in the foreground.
 /// SetForegroundWindow alone is refused unless this process got the last input, which is not
 /// the case after a keyboard-hook shortcut, a tray menu timer or a second launch.
